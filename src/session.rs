@@ -1,6 +1,9 @@
 //! `lig shell`: runs the shell in a PTY, mirrors its screen with vt100 and draws the suggestion popup.
 //! Input, output and resizes feed one event loop ([`Session`]); completion runs on a worker thread.
 
+#[path = "preview/session.rs"]
+mod previews;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -76,7 +79,10 @@ enum Event {
     /// The startup reader waits for an acknowledgment before reading again.
     Output(Vec<u8>, Option<Sender<bool>>),
     Exit,
+    #[cfg(unix)]
+    Shutdown(i32),
     Resize,
+    PreviewReady(u64, std::sync::Arc<crate::preview::Document>),
     /// Suggestions for `line`; `loading` names what is still being fetched; `command` is the
     /// command they complete, aliases expanded.
     Done {
@@ -460,6 +466,7 @@ struct StartupCursor {
 struct OriginReplay {
     bytes: Vec<u8>,
     prompt: Option<usize>,
+    preview_prompt: Option<usize>,
 }
 
 impl OriginReplay {
@@ -471,17 +478,33 @@ impl OriginReplay {
         true
     }
 
-    fn rebase(self, rows: u16, cols: u16, (row, col): (u16, u16)) -> (vt100::Parser, Option<PromptEnd>) {
-        let mut parser = vt100::Parser::new(rows, cols, usize::from(rows));
+    fn rebase(
+        self,
+        (rows, cols): (u16, u16),
+        (row, col): (u16, u16),
+        unknown_rows: &mut u16,
+        mut preview: Option<&mut previews::ScreenTracking>,
+    ) -> (vt100::Parser, Option<PromptEnd>) {
+        let history = if preview.is_some() { previews::PROMPT_HISTORY } else { usize::from(rows) };
+        let mut parser = vt100::Parser::new(rows, cols, history);
         parser.process(format!("\x1b[{};{}H", row.min(rows), col.min(cols)).as_bytes());
+        *unknown_rows = row.saturating_sub(1).min(rows);
+        let mut process = |parser: &mut vt100::Parser, bytes: &[u8], mark| {
+            if let Some(preview) = &mut preview {
+                preview.replay(parser, unknown_rows, bytes, mark);
+            } else {
+                parser.process(bytes);
+            }
+        };
         let at = self.prompt.unwrap_or(self.bytes.len());
-        parser.process(&self.bytes[..at]);
+        process(&mut parser, &self.bytes[..at], self.preview_prompt.filter(|&mark| mark <= at));
         let anchor = self.prompt.map(|_| {
             let screen = parser.screen();
             let (row, col) = screen.cursor_position();
             PromptEnd { row, col, prefix: screen.contents_between(row, 0, row, col) }
         });
-        parser.process(&self.bytes[at..]);
+        let mark = self.preview_prompt.filter(|&mark| mark > at).map(|mark| mark - at);
+        process(&mut parser, &self.bytes[at..], mark);
         (parser, anchor)
     }
 }
@@ -645,11 +668,16 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
 
     let raw = term::RawMode::enable()?;
     crate::log(&format!("startup shell={} size={rows}x{cols} origin=async", shell.display()));
-    let parser = vt100::Parser::new(rows, cols, usize::from(rows));
     let cfg = Config::load();
+    let scrollback = if cfg.preview.enabled { previews::PROMPT_HISTORY } else { usize::from(rows) };
+    let parser = vt100::Parser::new(rows, cols, scrollback);
     crate::icons::set_overrides(&cfg.icons);
 
     let (tx, rx) = unbounded::<Event>();
+    #[cfg(unix)]
+    if cfg.preview.enabled {
+        previews::watch_shutdown(tx.clone())?;
+    }
     let startup_cursor = StartupCursor::new();
     spawn_stdin_reader(tx.clone());
     spawn_pty_reader(reader, tx.clone(), startup_cursor.is_some());
@@ -670,6 +698,8 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
     let (req_tx, req_rx) = unbounded::<Request>();
     let behavior = cfg.behavior.clone();
     let events = tx.clone();
+    let bindings = Bindings::new(&cfg.keys);
+    let preview = cfg.preview.enabled.then(|| previews::State::new(&cfg.preview, &bindings, tx.clone()));
     std::thread::spawn(move || worker(req_rx, tx, behavior));
     std::thread::spawn(crate::help::prune_cache);
 
@@ -678,9 +708,9 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         insert_file,
         query_file,
         fish_sequence: 0,
-        unknown_rows: 0,
         startup_cursor,
         cursor_input: CursorInput::default(),
+        unknown_rows: 0,
         insertion_transport: InsertionTransport::for_shell(&shell),
         fish_shell: shell_name(&shell) == "fish" || is_powershell(&shell),
         report_key: is_powershell(&shell),
@@ -696,7 +726,7 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         prompt_end: None,
         shell_nav: false,
         cwd_fallback: std::env::current_dir().unwrap_or_else(|_| "/".into()),
-        bindings: Bindings::new(&cfg.keys),
+        bindings,
         shell_asked: None,
         shell_unanswered: vec![],
         shell_asked_at: None,
@@ -706,6 +736,7 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         history_folder: false,
         run_after_insert: None,
         cfg,
+        preview,
         pty: writer,
         shell_pty: pty_handle,
         parser,
@@ -759,13 +790,19 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         dirty_since: Instant::now(),
         last_output: Instant::now(),
     };
-    s.event_loop(&rx);
+    let signal = s.event_loop(&rx);
 
     s.clear_popup();
+    drop(s.preview.take());
+    #[cfg(unix)]
+    if signal.is_some() {
+        previews::terminate_shell(s.shell_pid);
+    }
     let _ = std::fs::remove_file(&s.insert_file);
     let _ = std::fs::remove_file(&s.query_file);
     drop(raw);
-    Ok(s.shell_pty.wait())
+    let status = s.shell_pty.wait();
+    Ok(signal.map_or(status, |signal| 128 + signal))
 }
 
 fn spawn_stdin_reader(tx: Sender<Event>) {
@@ -780,7 +817,13 @@ fn spawn_stdin_reader(tx: Sender<Event>) {
                     }
                 }
                 _ => {
-                    let _ = tx.send(Event::Exit);
+                    // The terminal went away while the child still owns its PTY.
+                    // Shut down the child before waiting for its exit.
+                    #[cfg(unix)]
+                    let event = Event::Shutdown(libc::SIGHUP);
+                    #[cfg(not(unix))]
+                    let event = Event::Exit;
+                    let _ = tx.send(event);
                     break;
                 }
             }
@@ -1017,6 +1060,13 @@ struct PromptEnd {
     prefix: String,
 }
 
+fn tracked_scrollback(screen: &mut vt100::Screen) -> u16 {
+    screen.set_scrollback(usize::MAX);
+    let rows = screen.scrollback().min(usize::from(u16::MAX)) as u16;
+    screen.set_scrollback(0);
+    rows
+}
+
 struct PendingSnapshot {
     id: u64,
     deadline: Instant,
@@ -1081,10 +1131,9 @@ impl FishRefresh {
 struct Session {
     query_file: PathBuf,
     fish_sequence: u64,
-    /// Rows above the startup cursor are absent from the screen model.
-    unknown_rows: u16,
     startup_cursor: Option<StartupCursor>,
     cursor_input: CursorInput,
+    unknown_rows: u16,
     insertion_transport: InsertionTransport,
     /// The shell reports its line when asked, as fish does; PowerShell speaks the same
     /// protocol (see shell/lig.ps1).
@@ -1112,6 +1161,7 @@ struct Session {
     unconfirmed_at: Instant,
     fish_refresh: Option<FishRefresh>,
     cfg: Config,
+    preview: Option<previews::State>,
     /// The line the shell was last asked about (see [`ZSH_COMPLETE_KEY`]).
     shell_asked: Option<String>,
     /// The lines asked about and not answered yet, oldest first, and when the last was asked.
@@ -1219,7 +1269,7 @@ struct Session {
 }
 
 impl Session {
-    fn event_loop(&mut self, rx: &Receiver<Event>) {
+    fn event_loop(&mut self, rx: &Receiver<Event>) -> Option<i32> {
         loop {
             let startup_wake =
                 self.startup_cursor.as_mut().map_or(StartupWake::Wait, |p| p.deadline.at(Instant::now(), || rx.len()));
@@ -1228,6 +1278,7 @@ impl Session {
             }
             self.expire_cursor_input();
             self.resync_tick();
+            self.preview_tick();
             if self.shell_answer_due().is_some_and(|due| due <= Instant::now()) {
                 self.shell_asked_at = None;
                 self.ask_shell_again();
@@ -1299,6 +1350,9 @@ impl Session {
                 let w = self.last_output + PROMPT_SETTLE;
                 deadline = Some(deadline.map_or(w, |d| d.min(w)));
             }
+            if let Some(w) = self.preview_wake() {
+                deadline = Some(deadline.map_or(w, |d| d.min(w)));
+            }
             let ev = if startup_wake == StartupWake::Drain {
                 match rx.try_recv() {
                     Ok(ev) => ev,
@@ -1344,12 +1398,12 @@ impl Session {
                         self.render();
                         continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return None,
                 }
             } else {
                 match rx.recv() {
                     Ok(ev) => ev,
-                    Err(_) => return,
+                    Err(_) => return None,
                 }
             };
             match ev {
@@ -1383,6 +1437,7 @@ impl Session {
                     self.on_done(line, items, loading, command)
                 }
                 Event::Resize => self.on_resize(),
+                Event::PreviewReady(id, document) => self.on_preview_ready(id, document),
                 // The local nu's, even when they come during a `lig ssh`.
                 Event::ShellSpecs(specs) => match &mut self.remote {
                     Some(r) => r.local_env.shell_specs = Some(specs),
@@ -1425,7 +1480,9 @@ impl Session {
                         }
                     }
                 }
-                Event::Exit => return,
+                Event::Exit => return None,
+                #[cfg(unix)]
+                Event::Shutdown(signal) => return Some(signal),
             }
         }
     }
@@ -1445,7 +1502,7 @@ impl Session {
     fn on_terminal_input(&mut self, data: Vec<u8>, read_at: Instant) {
         for part in self.cursor_input.feed(data, self.awaited_reports()) {
             match part {
-                CursorInputPart::Keys(bytes) => self.on_input(&bytes),
+                CursorInputPart::Keys(bytes) => self.on_terminal_keys(bytes),
                 CursorInputPart::Report(_, position) if self.startup_cursor.is_some() => {
                     // While the child query is still held, this is Lig's reply,
                     // even if it arrived too late to use for the startup model.
@@ -1461,7 +1518,7 @@ impl Session {
                 CursorInputPart::Report(_, position) if self.resync.as_ref().is_some_and(|r| r.asked.is_some()) => {
                     self.resynced(Some(position));
                 }
-                CursorInputPart::Report(bytes, _) => self.on_input(&bytes),
+                CursorInputPart::Report(bytes, _) => self.on_terminal_keys(bytes),
             }
         }
         if self.awaited_reports() != Reports::Due {
@@ -1472,7 +1529,7 @@ impl Session {
     fn flush_cursor_partial(&mut self) {
         let bytes = self.cursor_input.flush_partial();
         if !bytes.is_empty() {
-            self.on_input(&bytes);
+            self.on_terminal_keys(bytes);
         }
     }
 
@@ -1496,10 +1553,13 @@ impl Session {
         crate::log(&format!("startup origin={origin:?}"));
         if let Some(origin) = origin {
             if let Some(replay) = replay {
-                let (rows, cols) = self.parser.screen().size();
-                let (parser, prompt) = replay.rebase(rows, cols, origin);
+                let (parser, prompt) = replay.rebase(
+                    self.parser.screen().size(),
+                    origin,
+                    &mut self.unknown_rows,
+                    self.preview.as_mut().map(|preview| &mut preview.screen),
+                );
                 self.parser = parser;
-                self.unknown_rows = origin.0.saturating_sub(1).min(rows);
                 if self.prompt_end.is_some() {
                     self.prompt_end = prompt;
                     self.read_line_from_screen();
@@ -1553,7 +1613,11 @@ impl Session {
         {
             probe.replay = None;
         }
-        self.parser.process(bytes);
+        if let Some(preview) = &mut self.preview {
+            preview.screen.process(&mut self.parser, &mut self.unknown_rows, bytes);
+        } else {
+            self.parser.process(bytes);
+        }
     }
 
     fn record_startup_prompt(&mut self) {
@@ -1627,6 +1691,7 @@ impl Session {
     }
 
     fn erase(&mut self, w: &mut Vec<u8>) {
+        self.erase_preview(w);
         if let Some(r) = self.drawn.take() {
             self.begin_sync(w);
             popup::erase(w, self.parser.screen(), r);
@@ -1755,6 +1820,7 @@ impl Session {
                     w.extend_from_slice(b"\r\n");
                     self.process_child_screen(b"\r\n");
                 }
+                self.mark_preview_prompt();
             }
         }
         w.extend_from_slice(&fwd[at..]);
@@ -1806,6 +1872,9 @@ impl Session {
         crate::log(&format!("buffer cursor={cursor} characters={}", text.chars().count()));
         self.editing = true;
         self.hidden = false;
+        if let Some(preview) = &mut self.preview {
+            preview.input_tail = text.chars().skip(cursor).collect();
+        }
         self.set_line(text.chars().take(cursor).collect());
     }
 
@@ -1873,6 +1942,7 @@ impl Session {
     }
 
     fn reset_line(&mut self) {
+        self.reset_preview_prompt();
         self.editing = false;
         self.foreign = false;
         self.unconfirmed.clear();
@@ -2049,6 +2119,7 @@ impl Session {
             }
             Msg::Finish => {
                 crate::log("reader finished");
+                self.reset_preview_prompt();
                 self.history_mode = false;
                 self.fish_refresh = None;
                 self.unconfirmed.clear();
@@ -2071,6 +2142,7 @@ impl Session {
             }
             Msg::Path(p) => self.env.path = Some(p),
             Msg::Cwd(c) => {
+                self.mark_preview_prompt();
                 // Follow the shell's cwd so hosts reading ours from `/proc` inherit it.
                 if self.remote.is_none() {
                     let _ = std::env::set_current_dir(&c);
@@ -2137,6 +2209,9 @@ impl Session {
         let mut env = self.env.clone();
         if env.cwd.as_os_str().is_empty() {
             env.cwd = self.shell_pid.and_then(crate::process::cwd).unwrap_or_else(|| self.cwd_fallback.clone());
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.cwd.clone_from(&env.cwd);
         }
         let _ = self.req_tx.send(Request { line: self.line.clone(), env, manual: self.manual });
         // Loading until answered (the worker may be busy with an older request);
@@ -2326,6 +2401,10 @@ impl Session {
                 passthrough = true;
                 continue;
             }
+            if self.preview_key(&key) {
+                redraw = true;
+                continue;
+            }
             let mut action = self.bindings.action(&key);
             // Esc Esc in one read arrives as Alt+Esc.
             let unmodified = Key { alt: false, ..key.clone() };
@@ -2352,6 +2431,7 @@ impl Session {
                 Some(Action::Next) => {
                     self.navigated = true;
                     self.selected = (self.selected + 1) % self.items.len();
+                    self.preview_selection_changed();
                     redraw = true;
                 }
                 Some(Action::Prev) if self.selected == 0 && !self.cfg.behavior.wrap_around => {
@@ -2361,7 +2441,10 @@ impl Session {
                 }
                 Some(Action::Prev) => {
                     self.navigated = true;
-                    self.selected = (self.selected + self.items.len() - 1) % self.items.len();
+                    if self.items.len() > 1 {
+                        self.selected = (self.selected + self.items.len() - 1) % self.items.len();
+                        self.preview_selection_changed();
+                    }
                     redraw = true;
                 }
                 Some(Action::History | Action::FolderHistory) => {
@@ -2688,6 +2771,7 @@ impl Session {
 
     /// Close the popup for this line; it comes back when the line changes.
     fn dismiss(&mut self) {
+        self.reset_preview_zoom();
         self.history_mode = false;
         self.dismissed = Some(self.line.clone());
         self.manual = false;
@@ -2695,6 +2779,7 @@ impl Session {
 
     /// Insert the selected suggestion; with `run`, run the line after it (`enter_runs_commands`).
     fn accept_selected(&mut self, fwd: &mut Vec<u8>, run: bool) {
+        self.reset_preview_zoom();
         self.history_mode = false;
         let s = &self.items[self.selected];
         if s.kind == Kind::Execute {
@@ -2764,6 +2849,7 @@ impl Session {
     /// its content went (see [`Resync`]).
     fn on_resize(&mut self) {
         let Some((rows, cols)) = term::size() else { return };
+        self.preview_resizing((rows, cols));
         self.shell_pty.resize(rows, cols, term::pixels());
         if let Some(probe) = &mut self.startup_cursor {
             // Its reply is for the old geometry. Keep owning and consume it
@@ -2863,6 +2949,7 @@ impl Session {
         let r = self.resync.take().unwrap();
         let (rows, cols) = r.size.unwrap_or_else(|| self.parser.screen().size());
         let old_cols = self.parser.screen().size().1;
+        let preview_prompt = self.preview_prompt_on_resize(cols, report);
         let (row, col) = self.parser.screen().cursor_position();
         // Without an answer, assume what most terminals do: scroll just enough to keep the cursor on screen.
         let (row, col) = report.map_or((row, col), |(r, c)| (r - 1, c - 1));
@@ -2871,6 +2958,7 @@ impl Session {
         if let Some(prompt) = &mut self.prompt_end {
             prompt.row = (i32::from(prompt.row) - shift).clamp(0, i32::from(rows) - 1) as u16;
         }
+        self.preview_resynced(preview_prompt, shift, rows, shift < 0 || cols != old_cols);
         self.drawn = self.drawn.and_then(|rect| shifted(rect, shift, rows));
         self.shown = self.shown.and_then(|rect| shifted(rect, shift, rows));
         if shift < 0 || cols != old_cols {
@@ -2891,9 +2979,7 @@ impl Session {
         if screen.alternate_screen() {
             return 0;
         }
-        screen.set_scrollback(usize::MAX);
-        let scrolled = screen.scrollback().min(usize::from(u16::MAX)) as u16;
-        screen.set_scrollback(0);
+        let scrolled = tracked_scrollback(screen);
         let row = screen.cursor_position().0;
         // A clear or resize can move the prompt above the startup row.
         self.unknown_rows = self.unknown_rows.min(scrolled.saturating_add(row));
@@ -2917,6 +3003,21 @@ impl Session {
                 top -= 1;
             }
             popup::layout_at(&self.cfg.ui, shown, screen.size(), screen.cursor_position(), top, tail.width() as u16)
+        }
+    }
+
+    /// Make blank space under the prompt without overwriting older output.
+    fn scroll_popup(&mut self, out: &mut Vec<u8>, scroll: u16) {
+        let screen = self.parser.screen();
+        let rows = screen.size().0;
+        let (row, col) = screen.cursor_position();
+        self.erase(out);
+        self.begin_sync(out);
+        let bytes = format!("\x1b[{rows};1H{}\x1b[{};{}H", "\n".repeat(usize::from(scroll)), row + 1 - scroll, col + 1);
+        out.extend_from_slice(bytes.as_bytes());
+        self.process_child_screen(bytes.as_bytes());
+        if let Some(prompt) = &mut self.prompt_end {
+            prompt.row = prompt.row.saturating_sub(scroll);
         }
     }
 
@@ -2946,6 +3047,7 @@ impl Session {
         crate::log(&format!("config: theme {} reloaded", ui.theme));
         self.cfg.ui.theme = ui.theme;
         self.cfg.ui.colors = ui.colors;
+        self.preview_theme_changed();
         true
     }
 
@@ -2997,24 +3099,16 @@ impl Session {
         let is_message = message.is_some();
         let shown: Vec<Suggestion> = if fresh || keep { self.items.clone() } else { message.into_iter().collect() };
         let mut layout = self.popup_layout(&shown);
-        let known_from = self.known_from();
-        if let Some(l) = &layout
-            && l.rect.row < known_from
+        let wide = self.layout_preview(&mut w, &mut layout, &shown, fresh && !is_message);
+        if !self.has_preview_layout()
+            && let Some(l) = &layout
+            && l.rect.row < self.known_from()
         {
             let (rows, _) = self.parser.screen().size();
-            let (row, col) = self.parser.screen().cursor_position();
+            let row = self.parser.screen().cursor_position().0;
             let scroll = l.rect.height.saturating_sub(rows - row - 1).min(row);
             if scroll > 0 {
-                self.erase(&mut w);
-                self.begin_sync(&mut w);
-                // Make blank space below the prompt without overwriting older output.
-                let bytes =
-                    format!("\x1b[{rows};1H{}\x1b[{};{}H", "\n".repeat(usize::from(scroll)), row + 1 - scroll, col + 1);
-                w.extend_from_slice(bytes.as_bytes());
-                self.parser.process(bytes.as_bytes());
-                if let Some(prompt) = &mut self.prompt_end {
-                    prompt.row = prompt.row.saturating_sub(scroll);
-                }
+                self.scroll_popup(&mut w, scroll);
                 layout = self.popup_layout(&shown);
             }
             if layout.as_ref().is_some_and(|l| l.rect.row < self.known_from()) {
@@ -3025,6 +3119,7 @@ impl Session {
         if keep && let (Some(l), Some(old)) = (layout.as_mut(), self.shown) {
             l.rect.col = old.col.min(self.parser.screen().size().1.saturating_sub(l.rect.width));
         }
+        let rect = wide.or_else(|| layout.as_ref().map(|l| l.rect));
         if std::env::var_os("LIG_LOG").is_some() {
             crate::log(&format!(
                 "render editing={} hidden={} foreign={} items={} current={} alternate={} cursor={:?} size={:?} rect={:?}",
@@ -3036,28 +3131,33 @@ impl Session {
                 self.parser.screen().alternate_screen(),
                 self.parser.screen().cursor_position(),
                 self.parser.screen().size(),
-                layout.as_ref().map(|l| l.rect)
+                rect
             ));
         }
         // Stays set across the brief erase/redraw around shell output.
-        self.shown = layout.as_ref().filter(|_| !is_message).map(|l| l.rect);
-        match (&layout, self.drawn) {
-            (Some(l), Some(old)) if l.rect == old => {}
-            _ => self.erase(&mut w),
+        self.shown = rect.filter(|_| !is_message);
+        if rect != self.drawn {
+            self.erase(&mut w);
         }
-        if let Some(l) = layout {
-            let h = l.visible();
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + h {
-                self.scroll = self.selected + 1 - h;
-            }
-            self.scroll = self.scroll.min(self.items.len().saturating_sub(h));
+        self.reconcile_preview(&mut w);
+        if let Some(rect) = rect {
             self.begin_sync(&mut w);
-            let (selected, scroll) = if is_message { (usize::MAX, 0) } else { (self.selected, self.scroll) };
-            popup::draw(&mut w, &self.cfg.ui, &l, &shown, selected, scroll);
+            if let Some(wide) = wide {
+                crate::preview::menu::draw(&mut w, &self.cfg.ui, wide, &shown, self.selected);
+            } else if let Some(l) = layout {
+                let h = l.visible();
+                if self.selected < self.scroll {
+                    self.scroll = self.selected;
+                } else if self.selected >= self.scroll + h {
+                    self.scroll = self.selected + 1 - h;
+                }
+                self.scroll = self.scroll.min(self.items.len().saturating_sub(h));
+                let (selected, scroll) = if is_message { (usize::MAX, 0) } else { (self.selected, self.scroll) };
+                popup::draw(&mut w, &self.cfg.ui, &l, &shown, selected, scroll);
+            }
+            self.draw_preview(&mut w);
             popup::restore_cursor(&mut w, self.parser.screen());
-            self.drawn = Some(l.rect);
+            self.drawn = Some(rect);
         }
         self.end_sync(&mut w);
         self.write_out(&w);
@@ -3158,13 +3258,35 @@ mod tests {
             let mut bytes = [before, mark].concat();
             let anchor = bytes.len();
             bytes.extend_from_slice(b"command");
-            let replay = OriginReplay { bytes, prompt: Some(anchor) };
-            let (parser, prompt) = replay.rebase(24, 80, (7, 8));
+            let replay = OriginReplay { bytes, prompt: Some(anchor), ..OriginReplay::default() };
+            let mut unknown_rows = 0;
+            let (parser, prompt) = replay.rebase((24, 80), (7, 8), &mut unknown_rows, None);
+            assert_eq!(unknown_rows, 6);
             let prompt = prompt.unwrap();
             assert_eq!((prompt.row, prompt.col), expected);
             assert!(prompt.prefix.ends_with("$ "));
             assert_eq!(parser.screen().cursor_position(), (expected.0, expected.1 + 7));
         }
+    }
+
+    #[test]
+    fn startup_replay_recovers_the_prompt_top_and_preserves_unknown_output() {
+        let replay = OriginReplay {
+            bytes: b"first\r\n$ command\r\nmore".to_vec(),
+            preview_prompt: Some(0),
+            prompt: Some(b"first\r\n$ ".len()),
+        };
+        let mut tracking = previews::ScreenTracking::new();
+        let mut unknown_rows = 0;
+        let (parser, prompt_end) = replay.rebase((24, 80), (23, 1), &mut unknown_rows, Some(&mut tracking));
+        assert_eq!(unknown_rows, 22);
+        assert_eq!(tracking.prompt_top, Some(21));
+        assert_eq!(prompt_end.unwrap().row, 23);
+        assert_eq!(parser.screen().cursor_position(), (23, 4));
+
+        let replay = OriginReplay { bytes: b"\x1b[2J\x1b[1;1H".to_vec(), ..OriginReplay::default() };
+        let _ = replay.rebase((24, 80), (23, 1), &mut unknown_rows, Some(&mut previews::ScreenTracking::new()));
+        assert_eq!(unknown_rows, 0);
     }
 
     #[test]

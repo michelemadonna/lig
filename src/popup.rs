@@ -1,5 +1,6 @@
 //! Draws the suggestion popup and restores what was underneath from the vt100 screen model.
 
+use std::fmt::Write as _;
 use std::io::Write;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -17,24 +18,24 @@ pub struct Rect {
 }
 
 /// Top-left, top-right, bottom-left, bottom-right, horizontal, vertical.
-type Border = [&'static str; 6];
+pub(crate) type Border = [&'static str; 6];
 const ROUNDED: Border = ["╭", "╮", "╰", "╯", "─", "│"];
 const SQUARE: Border = ["┌", "┐", "└", "┘", "─", "│"];
 
 #[derive(Clone, Copy)]
-struct Style {
-    border: Option<Border>,
-    pad_l: u16,
-    pad_r: u16,
+pub(crate) struct Style {
+    pub(crate) border: Option<Border>,
+    pub(crate) pad_l: u16,
+    pub(crate) pad_r: u16,
     /// Blank rows above and below the list.
     pad_v: u16,
     /// Between the name and description columns.
     gap: u16,
-    icon_gap: u16,
+    pub(crate) icon_gap: u16,
     desc_max: u16,
 }
 
-fn style(ui: &Ui) -> Style {
+pub(crate) fn style(ui: &Ui) -> Style {
     let border = match ui.border.as_str() {
         "none" => None,
         "square" => Some(SQUARE),
@@ -47,6 +48,7 @@ fn style(ui: &Ui) -> Style {
     }
 }
 
+#[derive(Clone)]
 pub struct Layout {
     pub rect: Rect,
     style: Style,
@@ -76,6 +78,10 @@ impl Layout {
     /// Rows available for suggestions.
     pub fn visible(&self) -> usize {
         (self.rect.height - self.chrome_h() - self.frame_h()) as usize
+    }
+
+    pub fn minimum_height(&self) -> u16 {
+        self.chrome_h() + 1
     }
 }
 
@@ -323,6 +329,49 @@ pub fn layout_at(
     Some(Layout { rect: Rect { row, col, height, width }, style, icon_w, name_w, desc_w, frame_lines })
 }
 
+pub(crate) fn render_candidate(
+    line: &mut String,
+    item: &Suggestion,
+    theme: &Theme,
+    selected: bool,
+    nerd: bool,
+    icon_width: usize,
+    name_width: usize,
+) {
+    let fg = if selected { &theme.sel_fg } else { &theme.fg };
+    if icon_width > 0 {
+        let (glyph, color) = crate::icons::glyph(item.kind, item.icon, &item.label, nerd);
+        let color = if item.kind == Kind::Info { theme.info_fg.as_str() } else { color };
+        let _ = write!(line, "\x1b[{color}m{}\x1b[{fg}m", fit(glyph, icon_width));
+    }
+    let label = fit(&item.label, name_width);
+    if item.kind == Kind::Info {
+        let _ = write!(line, "\x1b[3;{}m{label}\x1b[23;{fg}m", theme.info_fg);
+        return;
+    }
+    // Highlight the matching input, stopping before any ellipsis added by clipping.
+    let marked = matched(&item.label, &item.query);
+    let match_fg = if selected { fg } else { &theme.match_fg };
+    let mut original = item.label.chars();
+    let mut on = false;
+    for (i, c) in label.chars().enumerate() {
+        let original = original.next();
+        let highlight = original == Some(c) && marked.get(i) == Some(&true);
+        if highlight != on {
+            on = highlight;
+            if on {
+                let _ = write!(line, "\x1b[1;{match_fg}m");
+            } else {
+                let _ = write!(line, "\x1b[22;{fg}m");
+            }
+        }
+        line.push(c);
+    }
+    if on {
+        let _ = write!(line, "\x1b[22;{fg}m");
+    }
+}
+
 /// The popup as lines of text with SGR codes, each exactly `rect.width` wide.
 pub fn render(ui: &Ui, l: &Layout, items: &[Suggestion], selected: usize, scroll: usize) -> Vec<String> {
     let t: Theme = theme::resolve(ui);
@@ -363,32 +412,7 @@ pub fn render(ui: &Ui, l: &Layout, items: &[Suggestion], selected: usize, scroll
         line.push_str(&format!("\x1b[0;{bg};{fg}m{}", " ".repeat(st.pad_l as usize)));
         match items.get(idx) {
             Some(s) => {
-                if l.icon_w > 0 {
-                    let (glyph, color) = crate::icons::glyph(s.kind, s.icon, &s.label, nerd);
-                    let color = if s.kind == Kind::Info { t.info_fg.as_str() } else { color };
-                    line.push_str(&format!("\x1b[{color}m{}\x1b[{fg}m", fit(glyph, l.icon_w as usize)));
-                }
-                let label = fit(&s.label, l.name_w as usize);
-                if s.kind == Kind::Info {
-                    line.push_str(&format!("\x1b[3;{}m{label}\x1b[23;{fg}m", t.info_fg));
-                } else {
-                    // What was typed, highlighted where it matched; not the `…` of a cut label.
-                    let marked = matched(&s.label, &s.query);
-                    let original: Vec<char> = s.label.chars().collect();
-                    let mfg = if sel { fg } else { &t.match_fg };
-                    let mut on = false;
-                    for (i, c) in label.chars().enumerate() {
-                        let hl = marked.get(i) == Some(&true) && original.get(i) == Some(&c);
-                        if hl != on {
-                            on = hl;
-                            line.push_str(&if on { format!("\x1b[1;{mfg}m") } else { format!("\x1b[22;{fg}m") });
-                        }
-                        line.push(c);
-                    }
-                    if on {
-                        line.push_str(&format!("\x1b[22;{fg}m"));
-                    }
-                }
+                render_candidate(&mut line, s, &t, sel, nerd, usize::from(l.icon_w), usize::from(l.name_w));
                 if l.desc_w > 0 {
                     line.push_str(&format!(
                         "{}\x1b[{dfg}m{}\x1b[{fg}m",
@@ -419,8 +443,9 @@ pub fn render(ui: &Ui, l: &Layout, items: &[Suggestion], selected: usize, scroll
     }
     if let Some(bd) = st.border {
         // Left out when it doesn't fit between the corners and one `─`.
-        let counter = Some(format!(" {}/{} ", selected + 1, n))
-            .filter(|c| n > h && selected < n && c.width() + 3 <= w)
+        let counter = (n > h && selected < n)
+            .then(|| format!(" {}/{} ", selected + 1, n))
+            .filter(|c| c.width() + 3 <= w)
             .unwrap_or_default();
         let fill = w.saturating_sub(2 + counter.width() + usize::from(!counter.is_empty()));
         let tail =
@@ -502,8 +527,11 @@ pub fn preview(ui: &Ui, cols: u16) -> String {
 }
 
 pub fn draw(out: &mut Vec<u8>, ui: &Ui, l: &Layout, items: &[Suggestion], selected: usize, scroll: usize) {
-    let r = l.rect;
-    for (i, line) in render(ui, l, items, selected, scroll).iter().enumerate() {
+    draw_lines(out, l.rect, &render(ui, l, items, selected, scroll));
+}
+
+pub(crate) fn draw_lines(out: &mut Vec<u8>, r: Rect, lines: &[String]) {
+    for (i, line) in lines.iter().enumerate() {
         let _ = write!(out, "\x1b[{};{}H{line}", r.row as usize + i + 1, r.col + 1);
     }
 }
@@ -637,6 +665,15 @@ mod tests {
         let ui = Ui::default();
         let r = layout_at(&ui, &items(20), (24, 80), (23, 4), 21, 0).unwrap().rect;
         assert_eq!(r.row + r.height, 21);
+    }
+
+    #[test]
+    fn loading_message_has_no_candidate_counter() {
+        let ui = Ui::default();
+        let items = items(1);
+        let layout = layout(&ui, &items, (24, 80), (2, 4), 0).unwrap();
+        let lines = render(&ui, &layout, &items, usize::MAX, 0);
+        assert!(!lines.last().unwrap().contains('/'));
     }
 
     #[test]

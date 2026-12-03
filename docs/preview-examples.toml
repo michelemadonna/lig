@@ -1,0 +1,214 @@
+## External file previews
+## Set enabled = true in [preview]. For each tool you want to use, uncomment
+## its block and replace the matching table in your config. Add the PDF table
+## if it is absent. These examples use the tools on your shell's PATH.
+## Lines beginning with ## are notes and contextual references.
+
+## Directories. eza uses Nerd Font icons. The fallback tools keep hidden
+## entries visible too. eza and tree both honor Git ignore rules.
+# [preview.directory]
+# backend = "shell"
+# interpreter = "sh"
+# script = '''
+# if command -v eza >/dev/null 2>&1; then
+#     exec eza --color=always --icons=always --group-directories-first --git --git-ignore --tree --level=3 -a -- "$LIG_PREVIEW_FILE"
+# elif command -v tree >/dev/null 2>&1; then
+#     exec tree -a -C -L 3 --gitignore -- "$LIG_PREVIEW_FILE"
+# else
+#     exec ls -la -- "$LIG_PREVIEW_FILE"
+# fi
+# '''
+# output = "ansi"
+# fallback = "native"
+
+## Text and source. MIME types outside the text list use MediaInfo or file.
+# [preview.text]
+# backend = "shell"
+# interpreter = "sh"
+# script = '''
+# mime=$(file -Lb --mime-type -- "$LIG_PREVIEW_FILE" 2>/dev/null)
+# case "$mime" in
+#     text/*|application/json|application/xml|application/javascript|application/x-javascript|application/x-shellscript|application/x-yaml|application/yaml|application/toml)
+#         if command -v bat >/dev/null 2>&1; then
+#             viewer=bat
+#         elif command -v batcat >/dev/null 2>&1; then
+#             viewer=batcat
+#         else
+#             exec sed -n '1,500p' "$LIG_PREVIEW_FILE"
+#         fi
+#         exec "$viewer" --color=always --style=numbers --paging=never --line-range=:500 -- "$LIG_PREVIEW_FILE"
+#         ;;
+#     *)
+#         if command -v mediainfo >/dev/null 2>&1 && mediainfo -- "$LIG_PREVIEW_FILE" 2>/dev/null; then
+#             exit 0
+#         fi
+#         exec file -- "$LIG_PREVIEW_FILE"
+#         ;;
+# esac
+# '''
+# max_lines = 500
+# output = "ansi"
+# fallback = "native"
+
+## Images. Leave six rows of padding in Chafa's height calculation, with a
+## minimum Chafa height of ten rows. Lig clips the result to the preview pane.
+# [preview.image]
+# backend = "shell"
+# interpreter = "sh"
+# script = '''
+# cols=${LIG_PREVIEW_WIDTH:-80}
+# lines=${LIG_PREVIEW_HEIGHT:-40}
+# image_lines=$((lines - 6))
+# if [ "$image_lines" -lt 10 ]; then
+#     image_lines=10
+# fi
+# exec chafa --format=symbols --animate=off --size="${cols}x${image_lines}" -- "$LIG_PREVIEW_FILE"
+# '''
+# output = "ansi"
+# fallback = "native"
+
+## Video and audio. MediaInfo writes its usual text report.
+# [preview.media]
+# backend = "shell"
+# interpreter = "sh"
+# script = '''
+# if command -v mediainfo >/dev/null 2>&1; then
+#     exec mediainfo -- "$LIG_PREVIEW_FILE"
+# fi
+# exec file -- "$LIG_PREVIEW_FILE"
+# '''
+# output = "plain"
+# fallback = "native"
+
+## PDF. pdftotext is provided by Poppler.
+# [preview.rules.pdf]
+# backend = "shell"
+# interpreter = "sh"
+# script = '''
+# if command -v pdftotext >/dev/null 2>&1; then
+#     pdftotext "$LIG_PREVIEW_FILE" - 2>/dev/null | head -n 300
+# elif command -v mediainfo >/dev/null 2>&1; then
+#     exec mediainfo -- "$LIG_PREVIEW_FILE"
+# else
+#     exec file -- "$LIG_PREVIEW_FILE"
+# fi
+# '''
+# max_lines = 300
+# output = "plain"
+# fallback = "native"
+
+## Archives. Use 7zz or 7z. Compressed TAR listings stream the inner archive
+## through a pipe. The header uses four rows and the listing uses up to 296.
+# [preview.archive]
+# backend = "shell"
+# interpreter = "zsh"
+# script = '''
+# emulate -L zsh
+# setopt pipe_fail
+# preview_path=$LIG_PREVIEW_FILE
+# archiver=${commands[7zz]:-${commands[7z]:-}}
+# if [[ -z $archiver ]]; then
+#     exit 1
+# fi
+#
+# mime=$(file -Lb --mime-type -- "$preview_path" 2>/dev/null)
+# archive_type=$(file -b -- "$preview_path" 2>/dev/null)
+# archive_size=$(command wc -c < "$preview_path" 2>/dev/null)
+# archive_size=${archive_size//[[:space:]]/}
+# print -r -- "Archive: ${preview_path:t}"
+# print -r -- "Type: ${archive_type:-Unknown}"
+# print -r -- "Size: ${archive_size:-Unknown} bytes"
+# print
+#
+# case $mime in
+#     application/gzip|application/x-gzip|application/x-xz|application/x-bzip|application/x-bzip2)
+#         inner_mime=$(
+#             setopt no_pipe_fail
+#             "$archiver" x -so -bd -p- -- "$preview_path" </dev/null 2>/dev/null |
+#                 file -b --mime-type - 2>/dev/null
+#         )
+#         if [[ $inner_mime == application/x-tar || $inner_mime == application/x-gtar ]]; then
+#             if archive_listing=$(
+#                 "$archiver" x -so -bd -p- -- "$preview_path" </dev/null 2>/dev/null |
+#                     "$archiver" l -ba -bd -p- -si -ttar 2>/dev/null |
+#                     awk 'NR <= 296'
+#             ); then
+#                 print -r -- "$archive_listing"
+#                 exit 0
+#             fi
+#         fi
+#         ;;
+# esac
+#
+# if archive_listing=$(
+#     "$archiver" l -ba -bd -p- -- "$preview_path" </dev/null 2>/dev/null |
+#         awk 'NR <= 296'
+# ); then
+#     print -r -- "$archive_listing"
+# else
+#     print -r -- 'Archive preview unavailable (corrupt, encrypted, or unsupported archive).'
+# fi
+# '''
+# max_lines = 300
+# output = "plain"
+# fallback = "native"
+
+## Git diff in Lig. With previews enabled and delta on PATH, Alt+Z can use
+## delta --side-by-side --paging=never --width=<content columns>
+## for git add, diff and restore. The content area must be at least 80 columns.
+
+## Run these contextual reference commands from their fzf-tab handlers,
+## which supply $word, $group and $words.
+##
+## Git checkout/switch/merge/rebase
+##   git log --color=always --graph --decorate --date=short --max-count=30 \
+##       --pretty=format:"%C(auto)%h%C(reset) %C(blue)%ad%C(reset) %C(auto)%d%C(reset) %s %C(dim white)- %an%C(reset)" \
+##       -- "$word" 2>/dev/null
+## Git show/log
+##   git show --color=always --decorate --stat "$word" 2>/dev/null
+## Git fetch/pull/push
+##   git remote get-url "$word" 2>/dev/null
+##   git remote show "$word" 2>/dev/null
+##
+## MacPorts, for available or installed ports
+##   port info "$word" 2>/dev/null
+## APT install/reinstall
+##   apt-cache policy -- "$word" 2>/dev/null
+##   apt-cache show --no-all-versions -- "$word" 2>/dev/null
+## APT remove/purge
+##   dpkg-query -W -f='Package: ${Package}\nVersion: ${Version}\nArchitecture: ${Architecture}\nStatus: ${Status}\n\n${Description}\n' "$word" 2>/dev/null
+##   apt-cache policy -- "$word" 2>/dev/null
+## APT show and other actions
+##   apt-cache show -- "$word" 2>/dev/null
+##
+## kill/ps, for numeric candidates
+##   ps -p "$word" -o pid,ppid,user,%cpu,%mem,etime,lstart,command -ww 2>/dev/null
+## pkill/killall
+##   pgrep -fl -- "$word" 2>/dev/null
+##
+## SSH/SCP/SFTP. Read the SSH config when available and query DNS when dig
+## is on PATH. Remove the user and remote path from the candidate first.
+##   host="${word%%:*}"
+##   host="${host##*@}"
+##   awk -v host="$host" '
+##       BEGIN { IGNORECASE = 1; found = 0 }
+##       /^[[:space:]]*Host[[:space:]]+/ {
+##           if (found) exit
+##           for (i = 2; i <= NF; i++) {
+##               if ($i == host) { found = 1; print; break }
+##           }
+##           next
+##       }
+##       found { print }
+##   ' ~/.ssh/config
+##   dig +short "$host" 2>/dev/null
+##
+## Man pages
+##   MANWIDTH="${FZF_PREVIEW_COLUMNS:-90}" man "$word" 2>/dev/null | col -bx | head -n 300
+## Environment variables (Zsh)
+##   name="${word#\$}"
+##   printf "%s=%s\n" "$name" "${(P)name}"
+##
+## systemd on Linux
+##   SYSTEMD_COLORS=1 systemctl status "$word" --no-pager --full 2>/dev/null
+##   SYSTEMD_COLORS=1 journalctl -u "$word" --no-pager -n 100 2>/dev/null
