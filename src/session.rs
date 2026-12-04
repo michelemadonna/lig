@@ -2962,9 +2962,10 @@ impl Session {
         self.drawn = self.drawn.and_then(|rect| shifted(rect, shift, rows));
         self.shown = self.shown.and_then(|rect| shifted(rect, shift, rows));
         if shift < 0 || cols != old_cols {
-            // Rows above came back from the terminal's scrollback or were rewrapped: unknown now
-            // (`known_from` keeps this to the rows above the cursor).
+            // Rows above came back from scrollback or were rewrapped. Bound the unknown
+            // rows now, before new shell output can move the cursor.
             self.unknown_rows = u16::MAX;
+            self.known_from();
         }
         self.mark_dirty();
         if !r.held.is_empty() {
