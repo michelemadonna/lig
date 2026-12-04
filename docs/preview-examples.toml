@@ -67,13 +67,73 @@
 # output = "ansi"
 # fallback = "native"
 
-## Video and audio. MediaInfo writes its usual text report.
+## Video and audio. MediaInfo uses compact columns and wraps long fields.
 # [preview.media]
 # backend = "shell"
-# interpreter = "sh"
+# interpreter = "zsh"
 # script = '''
-# if command -v mediainfo >/dev/null 2>&1; then
-#     exec mediainfo -- "$LIG_PREVIEW_FILE"
+# emulate -L zsh
+# setopt extended_glob pipe_fail
+#
+# columns=${LIG_PREVIEW_WIDTH:-80}
+# [[ $columns == <-> ]] || columns=80
+# (( columns = columns < 15 ? 15 : columns ))
+# (( label_width = columns / 3 < 22 ? columns / 3 : 22 ))
+# (( value_width = columns - label_width - 3 ))
+# typeset -a reply labels values
+#
+# wrap_column() {
+#     local text=$1 limit=$2 chunk next
+#     reply=()
+#     while (( ${(m)#text} > limit )); do
+#         chunk=${text[1,limit]}
+#         while (( ${(m)#chunk} > limit )); do
+#             chunk=${chunk[1,-2]}
+#         done
+#         [[ $chunk == *[[:blank:]]* && $chunk != [[:blank:]]* ]] && chunk=${chunk%[[:blank:]]*}
+#         next=${text[${#chunk}+1]}
+#         while [[ -n $next ]] && (( ${(m)#next} == 0 )); do
+#             chunk+=$next
+#             next=${text[${#chunk}+1]}
+#         done
+#         reply+=("$chunk")
+#         text=${text[${#chunk}+1,-1]}
+#         text=${text##[[:blank:]]#}
+#     done
+#     reply+=("$text")
+# }
+#
+# format_media() {
+#     local line label value separator i
+#     local -i shown=0
+#     while IFS= read -r line; do
+#         line=${line//$'\t'/    }
+#         label=${line%%[[:blank:]]##:[[:blank:]]*}
+#         if [[ $label == "$line" ]]; then
+#             print -r -- "$line"
+#             [[ -n $line ]] && shown=1
+#             continue
+#         fi
+#         [[ ${(L)label} == 'complete name' ]] && continue
+#         value=${line#"$label"}
+#         value=${value##[[:blank:]]##:[[:blank:]]#}
+#         shown=1
+#         wrap_column "$label" "$label_width"
+#         labels=("${reply[@]}")
+#         wrap_column "$value" "$value_width"
+#         values=("${reply[@]}")
+#         for (( i = 1; i <= $#labels || i <= $#values; ++i )); do
+#             separator='   '
+#             (( i == 1 )) && separator=' : '
+#             printf '%s%s%s\n' "${(mr:$label_width:)labels[i]}" "$separator" "${values[i]}"
+#         done
+#     done
+#     (( shown ))
+# }
+#
+# if command -v mediainfo >/dev/null 2>&1 &&
+#     mediainfo -- "$LIG_PREVIEW_FILE" 2>/dev/null | format_media; then
+#     exit 0
 # fi
 # exec file -- "$LIG_PREVIEW_FILE"
 # '''
@@ -98,7 +158,7 @@
 # fallback = "native"
 
 ## Archives. Use 7zz or 7z. Compressed TAR listings stream the inner archive
-## through a pipe. The header uses four rows and the listing uses up to 296.
+## through a pipe. The header uses four rows and the tree uses up to 296.
 # [preview.archive]
 # backend = "shell"
 # interpreter = "zsh"
@@ -120,6 +180,43 @@
 # print -r -- "Size: ${archive_size:-Unknown} bytes"
 # print
 #
+# archive_tree() {
+#     awk '
+#         function add_path(name, segments, n, parent, i, key, node) {
+#             n = split(name, segments, "/")
+#             parent = 0
+#             for (i = 1; i <= n; i++) {
+#                 if (segments[i] == "" || segments[i] == ".") continue
+#                 key = parent SUBSEP segments[i]
+#                 if (!(key in ids)) {
+#                     if (nodes >= 296) return 0
+#                     node = ++nodes
+#                     ids[key] = node
+#                     names[node] = segments[i]
+#                     children[parent, ++counts[parent]] = node
+#                 }
+#                 parent = ids[key]
+#             }
+#             return parent
+#         }
+#         function show_tree(parent, indent, i, node, last) {
+#             for (i = 1; i <= counts[parent]; i++) {
+#                 node = children[parent, i]
+#                 last = i == counts[parent]
+#                 print indent (last ? "└── " : "├── ") names[node] \
+#                     (counts[node] || folders[node] ? "/" : "")
+#                 show_tree(node, indent (last ? "    " : "│   "))
+#             }
+#         }
+#         BEGIN { record_start = 1 }
+#         /^$/ { record_start = 1; current = 0; next }
+#         record_start && /^Path = / { current = add_path(substr($0, 8)) }
+#         current && /^(Folder = \+|Attributes = D)/ { folders[current] = 1 }
+#         { record_start = 0 }
+#         END { show_tree(0, "") }
+#     '
+# }
+#
 # case $mime in
 #     application/gzip|application/x-gzip|application/x-xz|application/x-bzip|application/x-bzip2)
 #         inner_mime=$(
@@ -130,8 +227,8 @@
 #         if [[ $inner_mime == application/x-tar || $inner_mime == application/x-gtar ]]; then
 #             if archive_listing=$(
 #                 "$archiver" x -so -bd -p- -- "$preview_path" </dev/null 2>/dev/null |
-#                     "$archiver" l -ba -bd -p- -si -ttar 2>/dev/null |
-#                     awk 'NR <= 296'
+#                     "$archiver" l -slt -ba -sccUTF-8 -bd -p- -si -ttar 2>/dev/null |
+#                     archive_tree
 #             ); then
 #                 print -r -- "$archive_listing"
 #                 exit 0
@@ -141,8 +238,8 @@
 # esac
 #
 # if archive_listing=$(
-#     "$archiver" l -ba -bd -p- -- "$preview_path" </dev/null 2>/dev/null |
-#         awk 'NR <= 296'
+#     "$archiver" l -slt -ba -sccUTF-8 -bd -spd -p- -- "$preview_path" </dev/null 2>/dev/null |
+#         archive_tree
 # ); then
 #     print -r -- "$archive_listing"
 # else
@@ -153,62 +250,3 @@
 # output = "plain"
 # fallback = "native"
 
-## Git diff in Lig. With previews enabled and delta on PATH, Alt+Z can use
-## delta --side-by-side --paging=never --width=<content columns>
-## for git add, diff and restore. The content area must be at least 80 columns.
-
-## Run these contextual reference commands from their fzf-tab handlers,
-## which supply $word, $group and $words.
-##
-## Git checkout/switch/merge/rebase
-##   git log --color=always --graph --decorate --date=short --max-count=30 \
-##       --pretty=format:"%C(auto)%h%C(reset) %C(blue)%ad%C(reset) %C(auto)%d%C(reset) %s %C(dim white)- %an%C(reset)" \
-##       -- "$word" 2>/dev/null
-## Git show/log
-##   git show --color=always --decorate --stat "$word" 2>/dev/null
-## Git fetch/pull/push
-##   git remote get-url "$word" 2>/dev/null
-##   git remote show "$word" 2>/dev/null
-##
-## MacPorts, for available or installed ports
-##   port info "$word" 2>/dev/null
-## APT install/reinstall
-##   apt-cache policy -- "$word" 2>/dev/null
-##   apt-cache show --no-all-versions -- "$word" 2>/dev/null
-## APT remove/purge
-##   dpkg-query -W -f='Package: ${Package}\nVersion: ${Version}\nArchitecture: ${Architecture}\nStatus: ${Status}\n\n${Description}\n' "$word" 2>/dev/null
-##   apt-cache policy -- "$word" 2>/dev/null
-## APT show and other actions
-##   apt-cache show -- "$word" 2>/dev/null
-##
-## kill/ps, for numeric candidates
-##   ps -p "$word" -o pid,ppid,user,%cpu,%mem,etime,lstart,command -ww 2>/dev/null
-## pkill/killall
-##   pgrep -fl -- "$word" 2>/dev/null
-##
-## SSH/SCP/SFTP. Read the SSH config when available and query DNS when dig
-## is on PATH. Remove the user and remote path from the candidate first.
-##   host="${word%%:*}"
-##   host="${host##*@}"
-##   awk -v host="$host" '
-##       BEGIN { IGNORECASE = 1; found = 0 }
-##       /^[[:space:]]*Host[[:space:]]+/ {
-##           if (found) exit
-##           for (i = 2; i <= NF; i++) {
-##               if ($i == host) { found = 1; print; break }
-##           }
-##           next
-##       }
-##       found { print }
-##   ' ~/.ssh/config
-##   dig +short "$host" 2>/dev/null
-##
-## Man pages
-##   MANWIDTH="${FZF_PREVIEW_COLUMNS:-90}" man "$word" 2>/dev/null | col -bx | head -n 300
-## Environment variables (Zsh)
-##   name="${word#\$}"
-##   printf "%s=%s\n" "$name" "${(P)name}"
-##
-## systemd on Linux
-##   SYSTEMD_COLORS=1 systemctl status "$word" --no-pager --full 2>/dev/null
-##   SYSTEMD_COLORS=1 journalctl -u "$word" --no-pager -n 100 2>/dev/null

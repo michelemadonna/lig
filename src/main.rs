@@ -1245,7 +1245,6 @@ const CONFIG_EXAMPLES: &str = r##"
 # git-branch = { color = "208" }
 # "*.rs" = { glyph = "🦀", color = "#dea584" }
 "##;
-const PREVIEW_CONFIG_EXAMPLES: &str = include_str!("../docs/preview-examples.toml");
 
 /// Bytes of padding the re-exec appends to `lig shell`'s argv.
 #[cfg(unix)]
@@ -1351,7 +1350,7 @@ fn main() -> Result<()> {
         Cmd::Config { what: ConfigCmd::Path } => println!("{}", config::config_path().display()),
         Cmd::Config { what: ConfigCmd::Default } => {
             let defaults = toml::to_string_pretty(&config::Config::default())?;
-            print!("{defaults}{CONFIG_EXAMPLES}\n{PREVIEW_CONFIG_EXAMPLES}");
+            print!("{defaults}{CONFIG_EXAMPLES}");
         }
     }
     Ok(())
@@ -1415,12 +1414,12 @@ mod shell_tests {
     #[test]
     fn preview_examples_are_opt_in_and_replace_default_tables() {
         let defaults = toml::to_string_pretty(&config::Config::default()).unwrap();
-        let generated = format!("{defaults}{CONFIG_EXAMPLES}\n{PREVIEW_CONFIG_EXAMPLES}");
+        let generated = format!("{defaults}{CONFIG_EXAMPLES}");
         let native: toml::Table = toml::from_str(&defaults).unwrap();
         let mut config: toml::Table = toml::from_str(&generated).unwrap();
         assert_eq!(config, native);
 
-        let active = PREVIEW_CONFIG_EXAMPLES
+        let active = include_str!("../docs/preview-examples.toml")
             .lines()
             .filter_map(|line| line.strip_prefix("# ").or_else(|| (line == "#").then_some("")))
             .collect::<Vec<_>>()

@@ -27,12 +27,14 @@ The native defaults show text, source code, images including WebP, archive entri
 
 ### External tools from fzf-tab
 
-`lig config` prints commented recipes for the tools used by the fzf-tab preview helper. Set `enabled = true` in your existing `[preview]` table, uncomment the recipe you want and replace the matching table in your config. Add `[preview.rules.pdf]` if it is absent. The recipes use `sh` or `zsh` and look for tools on your shell's PATH. [Commented TOML recipes](preview-examples.toml)
+The commented TOML recipes cover the tools used by the fzf-tab preview helper. Set `enabled = true` in your existing `[preview]` table, uncomment the recipe you want and replace the matching table in your config. Add `[preview.rules.pdf]` if it is absent. The recipes use `sh` or `zsh` and look for tools on your shell's PATH. [Commented TOML recipes](preview-examples.toml)
 
 - Directories use eza with colors, icons, Git status and a tree three levels deep. They fall back to tree or `ls`.
 - Text uses the first 500 lines with Bat or `batcat`, then `sed` when neither is installed.
 - Images use Chafa with the available width and a height of six fewer rows, with a minimum Chafa height of ten rows.
-- Media uses the MediaInfo text report, with `file` as a fallback. PDFs use up to 300 lines from `pdftotext` when available. Archive recipes use `7zz` or `7z` and can list the inner TAR through a pipe.
+- Media uses MediaInfo with compact columns and omits the `Complete name` field. Long labels and values wrap within their own columns. The fallback is `file`.
+- PDFs use up to 300 lines from `pdftotext` when available.
+- Archives use `7zz` or `7z` to show the archive name, type and size followed by a tree of member names. The recipes can list the inner TAR of a compressed archive through a pipe.
 
 The same file includes fzf-tab command references for non-file candidates such as Git refs, package names, processes, SSH hosts and systemd units. Those recipes run in fzf-tab. Lig's contextual file diffs for `git add`, `git diff` and `git restore` can already use Delta in the full-width preview.
 
