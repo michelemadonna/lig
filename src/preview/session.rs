@@ -81,6 +81,8 @@ pub(super) struct State {
     pub(super) input_tail: String,
     display: bool,
     wide_requested: bool,
+    height_requested: bool,
+    preferred_columns: u16,
     wide_order: Option<layout::WideOrder>,
     zoom_eligible: Option<bool>,
     selection: Option<usize>,
@@ -138,6 +140,8 @@ impl State {
             input_tail: String::new(),
             display: config.show_on == ShowOn::Always,
             wide_requested: false,
+            height_requested: false,
+            preferred_columns: 0,
             wide_order: None,
             zoom_eligible: None,
             selection: None,
@@ -187,6 +191,7 @@ impl State {
 
     fn reset_zoom(&mut self) {
         self.wide_requested = false;
+        self.height_requested = false;
         self.wide_order = None;
     }
 
@@ -198,6 +203,8 @@ impl State {
         }
         self.doc = None;
         self.zoom_eligible = None;
+        self.height_requested = false;
+        self.preferred_columns = 0;
         self.refresh_at = None;
         self.scroll = 0;
         self.placement = None;
@@ -236,6 +243,8 @@ impl State {
         });
         if !same_source {
             self.zoom_eligible = None;
+            self.height_requested = false;
+            self.preferred_columns = 0;
         }
         self.pending_id = self.worker.as_ref().unwrap().request(request.clone());
         self.title = render::title(&request.path);
@@ -357,32 +366,31 @@ impl State {
 fn side_menu(
     mut ui: crate::config::Ui,
     cols: u16,
+    preferred: u16,
     layout_menu: impl Fn(&crate::config::Ui) -> Option<popup::Layout>,
 ) -> Option<(popup::Layout, Position, u16)> {
-    let menu = layout_menu(&ui)?;
-    let natural = layout::side(menu.rect, cols);
-    if let Some((Position::Right, width)) = natural {
-        return Some((menu, Position::Right, width));
+    if cols.saturating_sub(ui.min_width) < layout::MIN_SIDE_COLUMNS
+        || ui.max_width.resolve(cols).is_some_and(|max| max < ui.min_width)
+    {
+        return None;
     }
-    const MIN_MENU_COLUMNS: u16 = 20;
-    ui.width = crate::config::Size::Cells(MIN_MENU_COLUMNS);
-    let anchor = layout_menu(&ui)?.rect.col;
-    let limit = cols.saturating_sub(layout::MIN_SIDE_COLUMNS);
-    let right = limit.saturating_sub(anchor).min(menu.rect.width);
-    let width = if right >= MIN_MENU_COLUMNS {
-        right
-    } else if let Some((side, width)) = natural {
-        return Some((menu, side, width));
-    } else if anchor >= layout::MIN_SIDE_COLUMNS {
-        limit.min(menu.rect.width)
+    let natural = layout_menu(&ui)?;
+    ui.width = crate::config::Size::Cells(ui.min_width);
+    let narrow = layout_menu(&ui)?;
+    let (_, room) = layout::side(narrow.rect, cols)?;
+    let wanted = preferred.max(layout::MIN_SIDE_COLUMNS).min(room);
+    // The popup stays anchored to the token until it hits the right edge.
+    // These are the largest menu widths that leave the wanted room on each side.
+    let anchor = narrow.rect.col;
+    let left = if anchor >= wanted { cols - wanted } else { 0 };
+    let right = cols.saturating_sub(anchor).saturating_sub(wanted);
+    let width = natural.rect.width.max(narrow.rect.width).min(left.max(right));
+    let menu = if width == natural.rect.width {
+        natural
     } else {
-        return None;
+        ui.width = crate::config::Size::Cells(width);
+        layout_menu(&ui)?
     };
-    if width < MIN_MENU_COLUMNS {
-        return None;
-    }
-    ui.width = crate::config::Size::Cells(width);
-    let menu = layout_menu(&ui)?;
     let (side, width) = layout::side(menu.rect, cols)?;
     Some((menu, side, width))
 }
@@ -411,6 +419,7 @@ impl Session {
     pub(super) fn preview_selection_changed(&mut self) {
         if let Some(preview) = &mut self.preview {
             preview.selection = None;
+            preview.height_requested = false;
         }
     }
 
@@ -604,7 +613,8 @@ impl Session {
                 true
             }
             Input::Zoom => {
-                if !preview.display || preview.selection != Some(self.selected) || preview.drawn.is_none() {
+                let Some(drawn) = preview.drawn else { return false };
+                if !preview.display || preview.selection != Some(self.selected) {
                     return false;
                 }
                 if preview.zoom_eligible == Some(true) {
@@ -613,6 +623,9 @@ impl Session {
                     } else {
                         preview.wide_requested = true;
                     }
+                } else if preview.doc.as_ref().is_some_and(|doc| doc.height_zoom) {
+                    preview.height_requested =
+                        !preview.height_requested && drawn.frame.height < self.cfg.preview.max_height;
                 }
                 true
             }
@@ -635,6 +648,13 @@ impl Session {
                 preview.loading_since = None;
                 self.mark_dirty();
                 return;
+            }
+            if !result.height_zoom {
+                preview.height_requested = false;
+            }
+            if preview.placement.is_some_and(|pane| !pane.expanded()) {
+                // A width-sensitive backend may return shorter lines on a narrower viewport.
+                preview.preferred_columns = preview.preferred_columns.max(result.width(&self.cfg.ui).saturating_add(2));
             }
             let refresh = if request.git.is_some() { Duration::from_secs(2) } else { REFRESH };
             preview.refresh_at = Some(Instant::now() + refresh);
@@ -736,8 +756,10 @@ impl Session {
             git_width: None,
             classify_only: false,
         };
-        let eligible = preview.request.as_ref().filter(|old| old.same_source(&request)).and(preview.zoom_eligible);
+        let same_source = preview.request.as_ref().is_some_and(|old| old.same_source(&request));
+        let eligible = if same_source { preview.zoom_eligible } else { None };
         let wide = preview.wide_requested && eligible == Some(true);
+        let tall = same_source && preview.height_requested;
         let (glyph, color) =
             crate::icons::glyph(item.kind, item.icon, &item.label, crate::icons::use_nerd(&self.cfg.ui.icons));
         preview.title_icon = (self.cfg.ui.icons != "none").then(|| (glyph.to_owned(), color));
@@ -795,8 +817,7 @@ impl Session {
         let cursor = screen.cursor_position();
         let prompt = preview.prompt(screen, preview.screen.prompt_top, self.prompt_end.as_ref().map(|p| p.row));
         let may_scroll = may_scroll && !screen.alternate_screen();
-        let maximum = config.max_height.unwrap_or(u16::MAX);
-        let minimum = config.min_height.min(maximum);
+        let minimum = config.min_height;
 
         let (layout, placement, request_height) = if wide {
             let height = menu::height(&self.cfg.ui, size.1);
@@ -822,7 +843,8 @@ impl Session {
             let layout_menu = |ui: &crate::config::Ui| popup::layout(ui, items, size, (0, cursor.1), token_width);
             let mut ui = self.cfg.ui.clone();
             ui.descriptions = false;
-            let Some((mut menu, position, width)) = side_menu(ui, size.1, layout_menu) else {
+            let preferred = if same_source { preview.preferred_columns } else { 0 };
+            let Some((mut menu, position, width)) = side_menu(ui, size.1, preferred, layout_menu) else {
                 preview.placement = None;
                 if preview.wide_requested && eligible.is_none() {
                     request.classify_only = true;
@@ -840,10 +862,10 @@ impl Session {
             let short =
                 doc.is_none_or(|doc| doc.image_size().is_none() && doc.content.lines() < usize::from(menu.rect.height));
             let floor = if short { 0 } else { minimum };
-            let preview_height = menu_height.max(floor).min(maximum);
+            let preview_height = if tall { config.max_height } else { menu_height.max(floor) };
             // Keep the worker's viewport independent of content fitting, so output cannot resize its own request.
             let reachable = if screen.alternate_screen() { available } else { above.max(below + prompt.start) };
-            let request_height = menu_height.max(minimum).min(maximum).min(reachable);
+            let request_height = menu_height.max(minimum).min(reachable);
             let prefer_above = list.is_some_and(|menu| menu.rect.row < prompt.start);
             let band = match layout::rows(
                 size.0,
@@ -852,7 +874,7 @@ impl Session {
                 menu.minimum_height(),
                 preview_height,
                 prefer_above,
-                may_scroll,
+                may_scroll && !tall,
             ) {
                 layout::Rows::Fit(band) => band,
                 layout::Rows::Scroll(rows) => return PreviewLayout::Scroll(rows),
@@ -863,7 +885,8 @@ impl Session {
             };
             menu.rect.height = menu.rect.height.min(band.height());
             menu.rect.row = band.next_to_prompt(menu.rect.height);
-            let height = menu.rect.height.max(floor).min(maximum).min(band.height());
+            let height = if tall { config.max_height } else { menu.rect.height.max(floor) }.min(band.height());
+            let request_height = if tall { height } else { request_height };
             let col = if position == Position::Right { menu.rect.col + menu.rect.width } else { menu.rect.col - width };
             let placement =
                 Placement { frame: Rect { row: band.next_to_prompt(height), col, height, width }, position };

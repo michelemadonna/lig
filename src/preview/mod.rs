@@ -62,6 +62,7 @@ pub struct Document {
     pub(crate) content: Content,
     text_width: u16,
     pub(crate) file_text: bool,
+    pub(crate) height_zoom: bool,
     pub(crate) git_diff: Option<git::Diff>,
 }
 
@@ -78,7 +79,7 @@ impl Document {
             }
             _ => 0,
         };
-        Self { content, text_width, file_text: false, git_diff: None }
+        Self { content, text_width, file_text: false, height_zoom: true, git_diff: None }
     }
 
     pub(crate) fn image_size(&self) -> Option<(u32, u32)> {
@@ -257,6 +258,7 @@ fn load(request: &Request, config: &Config, cache: &mut Cache, cancelled: &dyn F
     {
         let mut doc = Document::new(Content::Text(text));
         doc.git_diff = format;
+        doc.height_zoom = false;
         return Arc::new(doc);
     }
 
@@ -285,9 +287,11 @@ fn load(request: &Request, config: &Config, cache: &mut Cache, cancelled: &dyn F
         let _ = file.rewind();
     }
     let category = native::category(&ext, &header, meta.is_dir());
+    let source_text =
+        category == native::Category::Text && !header.starts_with(b"%PDF-") && native::decode_text(&header).is_ok();
     if request.classify_only {
         let mut document = Document::new(Content::Text(content::Text::plain("", 1)));
-        document.file_text = category == native::Category::Text;
+        document.file_text = source_text;
         return Arc::new(document);
     }
     let engine = native::engine(config, &ext, category);
@@ -322,7 +326,8 @@ fn load(request: &Request, config: &Config, cache: &mut Cache, cancelled: &dyn F
         match result {
             Ok(text) => {
                 let mut doc = Document::new(Content::Text(text));
-                doc.file_text = category == native::Category::Text;
+                doc.file_text = source_text && !matches!(engine.output, Output::MediainfoJson | Output::SevenZipList);
+                doc.height_zoom = !doc.file_text;
                 let result = Arc::new(doc);
                 if !cancelled()
                     && let Some(key) = cache_key
@@ -344,7 +349,7 @@ fn load(request: &Request, config: &Config, cache: &mut Cache, cancelled: &dyn F
             native::Options { config, engine, light: request.light, show_hidden: request.show_hidden, cancelled };
         match category.preview(path, file, &header, &opts) {
             Ok(content) => {
-                file_text = category == native::Category::Text;
+                file_text = source_text;
                 content
             }
             Err(err) => {
@@ -357,6 +362,7 @@ fn load(request: &Request, config: &Config, cache: &mut Cache, cancelled: &dyn F
     };
     let mut doc = Document::new(content);
     doc.file_text = file_text;
+    doc.height_zoom = !file_text;
     let result = Arc::new(doc);
     if !cancelled()
         && let Some(key) = cache_key

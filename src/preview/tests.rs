@@ -92,7 +92,7 @@ fn configuration_is_opt_in_validated_and_resolves_rules() {
     .unwrap()
     .preview;
     assert_eq!(cfg.min_height, 11);
-    assert_eq!(cfg.max_height, Some(18));
+    assert_eq!(cfg.max_height, 18);
     assert_eq!(cfg.show_on, config::ShowOn::OnHover);
     assert_eq!(cfg.on_hover_open_delay, 450);
     assert_eq!(cfg.animation, config::Animation::Reveal);
@@ -260,6 +260,13 @@ fn image_formats_and_first_gif_frame_are_decoded_natively() {
     let huge = dir.0.join("oversized.png");
     RgbaImage::new(3000, 3000).save(&huge).unwrap();
     assert!(text(&read(&request(huge), &Config::default())).contains("Content unavailable"));
+}
+
+#[test]
+fn side_zoom_image_fit_preserves_aspect_ratio() {
+    let fit = |size| super::raster::fit_cells(size, (8, 16), (40, 18), (1, 2));
+    assert_eq!(fit((48, 12)), (40, 10));
+    assert_eq!(fit((12, 48)), (9, 36));
 }
 
 #[test]
@@ -530,7 +537,7 @@ fn preview_key_defaults_distinguish_visibility_and_zoom() {
     assert_eq!(defaults.animation, config::Animation::None);
     assert_eq!(defaults.animation_duration_ms, 300);
     assert_eq!(defaults.min_height, 10);
-    assert_eq!(defaults.max_height, None);
+    assert_eq!(defaults.max_height, 20);
 }
 
 #[test]

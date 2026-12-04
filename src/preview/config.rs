@@ -139,8 +139,7 @@ pub struct Config {
     /// Duration of preview entrance transitions in milliseconds; 0 disables animation.
     pub animation_duration_ms: u64,
     pub min_height: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_height: Option<u16>,
+    pub max_height: u16,
     pub adaptive_size: bool,
     pub scroll_step: usize,
     pub max_bytes: usize,
@@ -170,7 +169,7 @@ impl Default for Config {
             animation: Animation::None,
             animation_duration_ms: 300,
             min_height: 10,
-            max_height: None,
+            max_height: 20,
             adaptive_size: true,
             scroll_step: 3,
             max_bytes: 262_144,
@@ -193,7 +192,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self) -> Result<(), String> {
-        if self.min_height == 0 || self.max_height == Some(0) {
+        if self.min_height == 0 || self.max_height == 0 {
             return Err("preview.min_height and preview.max_height must be positive row counts".into());
         }
         if !(1..=1_048_576).contains(&self.max_bytes) {

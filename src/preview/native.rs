@@ -229,7 +229,7 @@ fn text(path: &Path, file: File, opts: &Options<'_>) -> anyhow::Result<Text> {
     Ok(out.finish())
 }
 
-fn decode_text(raw: &[u8]) -> anyhow::Result<Cow<'_, str>> {
+pub(super) fn decode_text(raw: &[u8]) -> anyhow::Result<Cow<'_, str>> {
     let text = match raw {
         [0xff, 0xfe, 0, 0, ..] | [0, 0, 0xfe, 0xff, ..] => anyhow::bail!("UTF-32 is unsupported"),
         [0xff, 0xfe, bytes @ ..] | [0xfe, 0xff, bytes @ ..] => {

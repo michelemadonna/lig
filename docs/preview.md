@@ -130,7 +130,7 @@ on_hover_open_delay = 500
 animation = "fade"
 animation_duration_ms = 300
 min_height = 10
-max_height = 18
+max_height = 20
 
 [preview.keys]
 toggle = "alt-p"
@@ -141,15 +141,15 @@ page_up = "page-up"
 page_down = "page-down"
 ```
 
-The preview sits flush to the right of the completion menu. Lig can narrow the menu to make room and uses the left when the right is still too narrow. It hides descriptions while the preview is visible. Short text and directory listings use the menu's height. Longer content and images use the menu's height with a configured minimum. The optional cap applies to all previews, and images keep their aspect ratio within the frame. In very narrow terminals, Lig shows the regular completion menu.
+The inline preview sits flush against the completion menu on the side with more room, with ties going to the right. Lig uses the rendered content width to decide how far to narrow the menu, down to `ui.min_width` (30 columns by default). If there is no room for both the menu and a 20-column preview, Lig shows the regular completion menu. Descriptions are hidden while the preview is visible. Short text and directory listings use the menu’s height. Longer content and images use at least `min_height` where space permits. Images keep their original aspect ratio within the frame.
 
 - **Alt+P** opens or hides the preview. Closing it restores the regular menu and its description settings.
-- **Alt+Z** switches a text file or Git diff between the compact pane and a full-width frame. The wide view shows one row of suggestions with the same configured border, icons, colors and matching highlights as the vertical menu. The preview frame uses `min_height` rows unless capped by `max_height` or the available space.
+- **Alt+Z** switches a text file or Git diff between the compact pane and a full-width frame. The wide view shows one row of suggestions with the same configured border, icons, colors and matching highlights as the vertical menu. Its target height is `min_height`. For images, directories, archives, media and metadata, **Alt+Z** keeps the preview alongside the menu and requests `max_height` rows. The side preview fits the available rows without scrolling to gain height. A target at or below the compact height leaves the pane at its compact size.
 - Full-width Git diffs use two columns when `delta` is available and the content area is at least 80 columns wide. The compact view and terminals with fewer columns use a unified diff.
 
 When the preview fits above the prompt, the horizontal menu goes below it. Lig scrolls only the rows needed to fit the menu there, up to three with a border or one without. When the upper area only has room for the menu, Lig puts the menu above and makes room for the preview below. If the upper area is too short for the menu, both go below.
 
-Zoom lasts until the completion menu closes. Navigating to a non-text candidate shows the vertical menu temporarily. Navigating to text or a Git diff brings the wide preview back, including in `key_toggle` and `on_hover` modes. A manual preview close suppresses it for the current candidate. Press Alt+Z again to return to the compact view.
+Press Alt+Z again to return to the compact view. The extra height of a side preview resets when you select another candidate or close the preview. Full-width text zoom lasts until the completion menu closes. Navigating to a non-text candidate shows the vertical menu temporarily. Navigating to text or a Git diff brings the wide preview back, including in `key_toggle` and `on_hover` modes. A manual preview close suppresses it for the current candidate.
 
 `show_on` selects when the preview appears. `always` shows it for each selected file or folder; the toggle can hide it for the current selection, and the next selection shows it again. `key_toggle` starts hidden and shows only on an explicit open or toggle; closing it or changing selection hides it. `on_hover` starts a timer for each file or folder selection, shows the preview if the selection remains unchanged until `on_hover_open_delay`, and closes it when selection changes. A manual close suppresses reopening for that same selection. The default is `always`, with an `on_hover_open_delay` of `500` milliseconds. An empty key value disables that binding. Set `preview.keys.open` and `preview.keys.close` for dedicated bindings. Existing `[keys]` bindings and explicit preview shortcuts take precedence over the default zoom key. Ctrl+P remains the default previous-candidate key.
 
@@ -164,7 +164,7 @@ Zoom lasts until the completion menu closes. Navigating to a non-text candidate 
 | `animation` | `"none"` | Preview entrance effect: `"none"`, `"fade"`, or `"reveal"`. |
 | `animation_duration_ms` | `300` | Duration of `fade` and `reveal` transitions in milliseconds; `0` skips the transition. Maximum `30000`. |
 | `min_height` | `10` | Desired minimum height for compact previews of images and content with at least as many lines as the menu has rows. This is also the target height in full-width mode. The count includes the frame. |
-| `max_height` | omitted | Optional maximum preview height in rows including the frame. A maximum below the minimum takes priority. |
+| `max_height` | `20` | Target height for Alt+Z on non-text side previews, in rows including the frame. Existing values apply to this mode. Compact previews and full-width text zoom use their own sizing rules. |
 | `adaptive_size` | `true` | Fit the compact frame's width to the content. With `false`, the frame keeps the allocated width. |
 | `show_title` | `true` | Show the filename in the preview frame. |
 | `scroll_step` | `3` | Lines per wheel or line-scroll key. |

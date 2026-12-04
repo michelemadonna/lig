@@ -486,9 +486,12 @@ enabled = true
         self.assertNotRegex(term.output[before:], sequence)
 
     def test_unframed_image_falls_back_to_cells_at_bottom_edge(self):
-        term = self.shell('''[preview]
+        term = self.shell('''[ui]
+border = "none"
+height = 2
+[preview]
 enabled = true
-max_height = 2
+min_height = 2
 ''', terminal='iTerm.app')
         (term.home / 'sample-a.png').write_bytes(png())
         (term.home / 'sample-b.txt').touch()
@@ -766,6 +769,148 @@ image_protocol = "cells"
             screen = self.wait(lambda s: self.frame(s, contains=content))
             self.assertEqual(self.frame(screen, contains=content)[2], self.frame(screen, None)[2])
 
+    def test_inline_respects_the_menu_width_floor(self):
+        self.start_popup("""[ui]
+width = 20
+min_width = 42
+[preview]
+enabled = true
+adaptive_size = false
+""")
+        screen = self.wait(lambda s: 'MUST_RESTORE_A' in s and self.frame(s, None) and self.frame(s))
+        menu, pane = self.frame(screen, None), self.frame(screen)
+        self.assertEqual(menu[3], 42)
+        self.assertEqual(pane[1], menu[1] + menu[3])
+        self.tmux('resize-window', '-t', 'test:0', '-x', '61', '-y', '30')
+        self.wait(lambda s: self.frame(s, None) and self.frame(s) is None and 'MUST_RESTORE_A' not in s)
+
+    def test_alt_z_expands_archive_height_and_resets_on_selection(self):
+        for name in ('pack-a.zip', 'pack-b.zip'):
+            with zipfile.ZipFile(self.home / name, 'w') as archive:
+                archive.writestr('member.txt', 'short')
+        for maximum, target in (('', 20), ('max_height = 14', 14)):
+            with self.subTest(maximum=maximum):
+                try:
+                    self.start_popup(f"""[preview]
+enabled = true
+adaptive_size = false
+{maximum}
+""", command='cat pack-')
+                    screen = self.wait(lambda s: self.frame(s, 'pack-a.zip') and 'member.txt' in s)
+                    compact = self.frame(screen, 'pack-a.zip')
+                    position = self.terminal_position()
+
+                    def expanded(s, compact=compact, target=target):
+                        pane = self.frame(s, 'pack-a.zip')
+                        return pane and pane[1:] == (compact[1], target, compact[3])
+
+                    self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+                    self.wait(expanded)
+                    self.assertEqual(self.terminal_position(), position)
+                    self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+                    self.wait(lambda s, compact=compact: self.frame(s, 'pack-a.zip') == compact)
+                    self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+                    self.wait(expanded)
+                    self.tmux('send-keys', '-t', 'test:0.0', 'Tab')
+                    self.wait(lambda s, compact=compact: self.frame(s, 'pack-b.zip') == compact)
+                    self.assertEqual(self.terminal_position(), position)
+                finally:
+                    self.close_server()
+
+    def test_alt_z_does_not_shrink_a_compact_preview(self):
+        with zipfile.ZipFile(self.home / 'pack-a.zip', 'w') as archive:
+            archive.writestr('member.txt', 'short')
+        self.start_popup("""[preview]
+enabled = true
+max_height = 2
+""", command='cat pack-')
+        screen = self.wait(lambda s: self.frame(s, 'pack-a.zip') and 'member.txt' in s)
+        compact = self.frame(screen, 'pack-a.zip')
+        self.assertGreater(compact[2], 2)
+
+        def renders():
+            return sum(log.read_text().count('render editing=') for log in self.home.rglob('lig.log'))
+
+        before = renders()
+        self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+        after = self.wait(lambda _: renders() > before)
+        self.assertEqual(self.frame(after, 'pack-a.zip'), compact)
+
+    def test_alt_z_clamps_inline_height_and_passes_it_to_the_backend(self):
+        media = Path(__file__).parent / 'fixtures' / 'media' / 'clip.webm'
+        shutil.copyfile(media, self.home / 'pick-a.webm')
+        self.start_popup(r"""[preview]
+enabled = true
+min_height = 4
+[preview.media]
+backend = "shell"
+script = 'printf "CONTENT_HEIGHT_%s\n" "$LIG_PREVIEW_HEIGHT"'
+""", rows=14, command='cat pick-a.web')
+        self.wait(lambda s: self.frame(s, 'pick-a.webm') and 'CONTENT_HEIGHT_' in s)
+        position = self.terminal_position()
+        self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+        screen = self.wait(lambda s: (pane := self.frame(s, 'pick-a.webm')) and pane[2] == 12
+                           and 'CONTENT_HEIGHT_10' in s)
+        self.assertGreater(self.frame(screen, 'pick-a.webm')[1], 0)
+        self.assertEqual(self.terminal_position(), position)
+
+    def test_alt_z_keeps_height_when_backend_changes_its_line_count(self):
+        media = Path(__file__).parent / 'fixtures' / 'media' / 'clip.webm'
+        shutil.copyfile(media, self.home / 'pick-a.webm')
+        self.start_popup(r"""[preview]
+enabled = true
+adaptive_size = false
+min_height = 10
+max_height = 6
+[preview.media]
+backend = "shell"
+script = "if [ \"$LIG_PREVIEW_HEIGHT\" -ge 8 ]; then printf SINGLE; else printf 'TRIPLE_1\\nTRIPLE_2\\nTRIPLE_3'; fi"
+""", command='cat pick-a.web')
+        self.wait(lambda s: 'SINGLE' in s and self.frame(s, 'pick-a.webm'))
+        self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+        self.wait(lambda s: 'TRIPLE_3' in s and self.frame(s, 'pick-a.webm'))
+        for _ in range(5):
+            time.sleep(.04)
+            screen = self.screen()
+            self.assertIn('TRIPLE_3', screen)
+            self.assertEqual(self.frame(screen, 'pick-a.webm')[2], 6)
+
+    def test_alt_z_keeps_portrait_and_landscape_images_in_the_side_pane(self):
+        (self.home / 'image-a.png').write_bytes(png(12, 48))
+        (self.home / 'image-b.png').write_bytes(png(48, 12))
+        self.start_popup("""[preview]
+enabled = true
+adaptive_size = false
+[preview.image]
+image_protocol = "half_blocks"
+""", command='cat image-')
+        for index, name in enumerate(('image-a.png', 'image-b.png')):
+            if index:
+                self.tmux('send-keys', '-t', 'test:0.0', 'Tab')
+            screen = self.wait(lambda s, name=name: self.frame(s, name) and '▀' in s)
+            compact = self.frame(screen, name)
+            self.assertLess(compact[2], 20)
+            position = self.terminal_position()
+            self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+            self.wait(lambda s, name=name, compact=compact:
+                      (pane := self.frame(s, name)) and pane[1:] == (compact[1], 20, compact[3]))
+            self.assertEqual(self.terminal_position(), position)
+
+    def test_inline_trades_menu_width_for_long_text_only_as_needed(self):
+        (self.home / 'pick-a.txt').write_text('LONG_LINE_' + 'x' * 90 + '\n')
+        self.start_popup("""[ui]
+width = 70
+[preview]
+enabled = true
+adaptive_size = false
+""")
+        long = self.wait(lambda s: 'LONG_LINE_' in s and (menu := self.frame(s, None)) and menu[3] == 30)
+        long_width = self.frame(long)[3]
+        self.assertGreater(long_width, 20)
+        self.tmux('send-keys', '-t', 'test:0.0', 'Tab')
+        short = self.wait(lambda s: 'MUST_RESTORE_B' in s and (menu := self.frame(s, None)) and menu[3] > 30)
+        self.assertLess(self.frame(short, 'pick-b.txt')[3], long_width)
+
     def test_inline_narrows_the_candidate_list_only_when_visible(self):
         self.start_popup("""[ui]
 width = 85
@@ -787,7 +932,7 @@ show_on = "key_toggle"
         self.tmux('send-keys', '-t', 'test:0.0', 'M-p')
         self.wait(lambda s: self.frame(s) is None and menu_width(s) == 85 and 'MUST_RESTORE_A' not in s)
 
-    def test_vertical_menu_prefers_the_right_and_falls_back_to_the_left_on_resize(self):
+    def test_vertical_menu_moves_to_the_side_with_the_most_room_on_resize(self):
         with (self.home / '.zshrc').open('a') as rc:
             rc.write("if [[ -n $LIG_TTY ]]; then printf 'EARLIER_%02d\\n' {1..16}; fi\n")
         self.start_popup("""[ui]
@@ -810,19 +955,19 @@ adaptive_size = false
                 return False
             left_room = menu[1]
             right_room = width - menu[1] - menu[3]
+            if menu[3] < 30:
+                return False
             if left:
-                return right_room < 20 <= left_room and preview[1] + preview[3] == menu[1]
-            return right_room >= 20 and menu[1] + menu[3] == preview[1]
+                return left_room > right_room and preview[1] + preview[3] == menu[1]
+            return right_room >= left_room and menu[1] + menu[3] == preview[1]
 
         command = 'cat ' + 'x' * 29 + ' pick-'
         self.tmux('send-keys', '-t', 'test:0.0', '-l', command)
-        right = self.wait(lambda s: pane_on(s, 100, left=False))
-        self.assertGreater(self.frame(right, None)[1], self.frame(right)[3])
+        self.wait(lambda s: pane_on(s, 100, left=True))
         self.assertEqual(output_rows(), original)
 
         self.tmux('resize-window', '-t', 'test:0', '-x', '90', '-y', '24')
-        narrowed = self.wait(lambda s: pane_on(s, 90, left=False))
-        self.assertLess(self.frame(narrowed, None)[3], self.frame(right, None)[3])
+        self.wait(lambda s: pane_on(s, 90, left=True))
         self.tmux('resize-window', '-t', 'test:0', '-x', '76', '-y', '24')
         self.wait(lambda s: pane_on(s, 76, left=True))
         self.tmux('resize-window', '-t', 'test:0', '-x', '132', '-y', '24')
@@ -924,10 +1069,10 @@ zoom = "alt-x"
         self.tmux('send-keys', '-t', 'test:0.0', 'Escape')
         self.wait(lambda s: 'KEPT_3' in s and self.frame(s) is None)
 
-    def test_preview_follows_the_menu_height_until_its_own_cap(self):
+    def test_text_preview_keeps_its_compact_and_wide_heights_with_max_height(self):
         for i in range(12):
             (self.home / f'pick-extra-{i:02d}.txt').touch()
-        for maximum, expected in (('', 14), ('max_height = 6', 6)):
+        for maximum in ('', 'max_height = 6'):
             with self.subTest(maximum=maximum):
                 try:
                     self.start_popup(f"""[ui]
@@ -938,10 +1083,9 @@ enabled = true
 """)
                     screen = self.wait(lambda s: 'MUST_RESTORE_A' in s and self.frame(s, None))
                     self.assertEqual(self.frame(screen, None)[2], 14)
-                    self.assertEqual(self.frame(screen)[2], expected)
-                    if maximum:
-                        self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
-                        self.wait(lambda s: (pane := self.frame(s)) and pane[1:] == (0, 6, 100))
+                    self.assertEqual(self.frame(screen)[2], 14)
+                    self.tmux('send-keys', '-t', 'test:0.0', 'M-z')
+                    self.wait(lambda s: (pane := self.frame(s)) and pane[1:] == (0, 10, 100))
                 finally:
                     self.close_server()
 
@@ -1014,10 +1158,10 @@ show_on = "key_toggle"
             rc.write("if [[ -n $LIG_TTY ]]; then print -l START_ONE START_TWO START_THREE START_FOUR; fi\n")
         (self.home / 'config/lig/config.toml').write_text("""[ui]
 width = 32
+height = 1
 [preview]
 enabled = true
 min_height = 3
-max_height = 3
 """)
         self.tmux('new-session', '-d', '-x', '100', '-y', '18', '-s', 'test', '-c', str(self.home),
                   '/bin/sh', '-c', r'printf "\033[4;70HPRE_LIG_OUTPUT\033[11;1H"; exec "$0" -i', ZSH)

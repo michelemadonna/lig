@@ -47,11 +47,8 @@ impl Placement {
 
 pub fn side(menu: Rect, cols: u16) -> Option<(Position, u16)> {
     let right = cols.saturating_sub(menu.col.saturating_add(menu.width));
-    if right >= MIN_SIDE_COLUMNS {
-        Some((Position::Right, right))
-    } else {
-        (menu.col >= MIN_SIDE_COLUMNS).then_some((Position::Left, menu.col))
-    }
+    let (side, width) = if right >= menu.col { (Position::Right, right) } else { (Position::Left, menu.col) };
+    (width >= MIN_SIDE_COLUMNS).then_some((side, width))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -236,11 +233,11 @@ mod tests {
     }
 
     #[test]
-    fn side_prefers_right_until_it_is_too_narrow() {
+    fn side_prefers_more_room_and_breaks_ties_to_the_right() {
         let menu = |col| Rect { row: 3, col, width: 30, height: 4 };
-        assert_eq!(side(menu(42), 100), Some((Position::Right, 28)));
+        assert_eq!(side(menu(42), 100), Some((Position::Left, 42)));
         assert_eq!(side(menu(28), 100), Some((Position::Right, 42)));
-        assert_eq!(side(menu(42), 92), Some((Position::Right, 20)));
+        assert_eq!(side(menu(31), 92), Some((Position::Right, 31)));
         assert_eq!(side(menu(42), 91), Some((Position::Left, 42)));
         assert_eq!(side(menu(20), 69), Some((Position::Left, 20)));
         assert_eq!(side(menu(19), 68), None);
