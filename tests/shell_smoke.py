@@ -9,11 +9,12 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import unittest
 from pathlib import Path
-from fish_pty import Fish
+from fish_pty import BUFFER_KEY, Fish
 
 
 def zsh_cursor_query(repeats=1, split=False):
@@ -306,6 +307,39 @@ class ShellSmoke(unittest.TestCase):
         finally:
             subprocess.run(base + ['kill-server'], capture_output=True, timeout=5)
             self.assertEqual(term.close(17), 17)
+
+    def test_zsh_tab_opens_popup_then_moves_selection(self):
+        """PR #74: with Tab bound to toggle and next, Tab opens the popup and the next Tab
+        moves through it, even typed before the suggestions come."""
+        shell = os.environ.get('LIG_TEST_ZSH') or shutil.which('zsh')
+        if not shell:
+            self.skipTest('zsh is unavailable')
+        with tempfile.TemporaryDirectory(prefix='lig-zsh-tab-') as directory:
+            for name in ('jump', 'jumper'):
+                command = Path(directory) / name
+                command.write_text('#!/bin/sh\nexit 0\n')
+                command.chmod(0o755)
+            for typed in ('apart', 'together'):
+                with self.subTest(typed):
+                    term = Fish(wrapped=True, shell=shell, after_config=f"path=({directory} $path)\n",
+                                lig_config='[keys]\ntoggle = ["ctrl-space", "tab"]\n')
+                    try:
+                        term.send('jum')
+                        start = len(term.output)
+                        if typed == 'apart':
+                            term.send(b'\t')
+                            term.wait_popup('jump', start)
+                            term.send(b'\t')
+                        else:
+                            # A second Tab before the popup is drawn moves it too, not open it again.
+                            term.send(b'\t\t')
+                            term.wait_popup('jump', start)
+                        term.send(b'\r')
+                        term.send(BUFFER_KEY)
+                        term.wait_for(lambda: (term.home / 'buffer').exists())
+                        self.assertEqual((term.home / 'buffer').read_text().strip(), 'jumper')
+                    finally:
+                        self.assertEqual(term.close(17), 17)
 
     def smoke(self, shell, extra=''):
         term = Fish(wrapped=True, shell=shell, extra_config=extra)

@@ -260,6 +260,9 @@ Type as usual; the popup shows what fits.
   `history = false` keeps nothing and leaves `Ctrl+R` to the shell.
 - **Your shell's own keys stay yours**: history with the arrows, `Tab` once the popup is
   closed, fzf's `Ctrl+T`. Typing brings the popup back unless `toggle_only = true`.
+- **Use Tab to open Lig on demand**: add `"tab"` to `toggle` as well as `next`. Tab opens the
+  popup when it is closed and moves through suggestions when it is open; your shell's own Tab
+  completion is then out of reach at the prompt.
 
 ## Configuration
 
@@ -275,7 +278,7 @@ border = "rounded"         # square, none
 icons = "auto"             # nerd, unicode, none
 height = 8                 # max rows, or "30%"
 
-[keys]                     # `lig keys` shows any key's name
+[keys]                     # `lig keys` shows key names and all configured actions
 accept = ["enter"]
 next = ["tab", "down", "ctrl-n"]
 toggle = ["ctrl-space"]
@@ -313,6 +316,15 @@ With `toggle_only = true`, Lig keeps the popup closed while you type. Press the 
 `keys.toggle` (`Ctrl+Space` by default) to open it; while open, suggestions continue to update
 with the command line. Toggle it again or press `Esc` to close it; it also closes after a
 finished word. Until you toggle, Lig works out nothing for the line, so no registry is searched.
+
+To open the popup with Tab too, and move through it with the next Tab, update `[keys]`
+(your shell's own Tab completion is then out of reach at the prompt):
+
+```toml
+[keys]
+next = ["tab", "down", "ctrl-n"]
+toggle = ["ctrl-space", "tab"]
+```
 
 Try styles without editing anything: `lig preview --all`, `lig preview --theme nord`,
 `lig icons`. A new `theme` or `[colors]` shows in open tabs too, so a light/dark switcher can
@@ -359,7 +371,7 @@ its own: with `alias ls=eza`, an `ls.toml` makes `ls` complete from it and `eza`
 `lig specs check` reports mistakes, `lig complete "deploy -e "` shows the suggestions, and
 `lig specs generators` lists the built-in live values (`generators = [{ builtin = "git:branches" }]`).
 
-## tmux, zellij, ssh and mosh
+## tmux, zellij, Rex, ssh and mosh
 
 - Lig shows the program running in a pane, and its folder, as its own: tmux, WezTerm and
   `ps -t` see `nvim` or `claude` where you work, not `lig shell` (editor plugins that find
@@ -369,6 +381,9 @@ its own: with `alias ls=eza`, an `ls.toml` makes `ls` complete from it and `eza`
   as `lig shell`. On macOS this needs a zellij with `action set-resurrect-command` (newer
   than 0.45.1). Don't resurrect with `zellij attach --force-run-commands`: the prompt zellij
   shows for each pane is the safety net.
+- **Rex**: with `program_resume = true` in `[behavior]`, a tab Rex restores brings back the
+  program you had open there (Neovim and others that report themselves with OSC 7577) inside
+  Lig, in zsh, bash or fish, and quitting it leaves you at the shell, with the popup.
 - **ssh**: `scp` and `rsync` complete paths on the host (`scp notes.txt pi:Doc` →
   `pi:Documents/`) when the login needs no password (a key, ssh-agent or a `ControlMaster`
   connection). `lig ssh admin@pi` logs in like `ssh` and brings the popup to the host's zsh,

@@ -157,10 +157,13 @@ fn follow_terminal(parser: &mut vt100::Parser, rows: u16, cols: u16, (row, col):
 /// terminals keep their content anchored to the cursor (scrolling it into or out of their
 /// scrollback) where vt100 only cuts or adds rows at the bottom. lig asks the terminal where its
 /// cursor is and scrolls the model by as much; shell output waits meanwhile, so both cursors are
-/// compared at the same point of the stream.
+/// compared at the same point of the stream. An image does it too: the terminal moved its cursor
+/// past it, and the model skipped it (see [`crate::images`]).
 struct Resync {
     /// The size the model is to get (`None`: it has it already).
     size: Option<(u16, u16)>,
+    /// An image was drawn: its rows are blank in the model.
+    image: bool,
     ask_at: Instant,
     /// When it was asked; the answer is awaited for [`CURSOR_REPORT_WAIT`].
     asked: Option<Instant>,
@@ -521,13 +524,17 @@ impl StartupCursor {
     }
 }
 
-/// Replace this process with the plain shell (used when lig can't run).
+/// Replace this process with the plain shell (used when lig can't run), with the terminal's
+/// program resume token, which `main` took out of lig's environment.
 #[cfg(unix)]
-fn exec_shell(shell: &Path, login: bool) -> ! {
+fn exec_shell(shell: &Path, login: bool, token: Option<&str>) -> ! {
     use std::os::unix::process::CommandExt;
     let mut c = std::process::Command::new(shell);
     if login {
         c.arg("-l");
+    }
+    if let Some(token) = token {
+        c.env("OSC7577_TOKEN", token);
     }
     let err = c.env("LIG_DISABLE", "1").exec();
     eprintln!("lig: cannot run {}: {err}", shell.display());
@@ -536,8 +543,12 @@ fn exec_shell(shell: &Path, login: bool) -> ! {
 
 /// Run the plain shell in this console and exit with its status (Windows can't replace a process).
 #[cfg(windows)]
-fn exec_shell(shell: &Path, _login: bool) -> ! {
-    match std::process::Command::new(shell).env("LIG_DISABLE", "1").status() {
+fn exec_shell(shell: &Path, _login: bool, token: Option<&str>) -> ! {
+    let mut c = std::process::Command::new(shell);
+    if let Some(token) = token {
+        c.env("OSC7577_TOKEN", token);
+    }
+    match c.env("LIG_DISABLE", "1").status() {
         Ok(st) => std::process::exit(st.code().unwrap_or(1)),
         Err(err) => {
             eprintln!("lig: cannot run {}: {err}", shell.display());
@@ -602,6 +613,97 @@ fn insertion_bytes(transport: InsertionTransport, fish: bool, file: &Path, paylo
     }
 }
 
+/// What lig types at the first prompt to run the program it was started to resume: the shell
+/// integration's function, which reads the program's arguments from `LIG_RESUME_FILE` (never as
+/// shell code). The leading space keeps it out of the history.
+const RESUME_LINE: &[u8] = b" _lig_resume\r";
+
+/// Where the program lig was started to resume stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeLine {
+    None,
+    /// To type at the first prompt.
+    Waiting,
+    /// Typed: it runs until the line finishes.
+    Running,
+}
+
+/// lig's side of program resume (OSC 7577) when `behavior.program_resume` is on and the
+/// terminal gave a token: records go out under lig's pid, as `lig shell … -- <argv>`.
+#[cfg(unix)]
+fn program_relay(shell: &Path, login: bool, resumed: bool, token: Option<&str>) -> Option<crate::resume::Relay> {
+    let outer = token?.to_string();
+    let pid = std::process::id();
+    let exe = crate::process::executable(pid).or_else(|| std::env::current_exe().ok())?;
+    let mut prefix = vec![exe.to_str()?.to_string(), "shell".into(), "--shell".into(), shell.to_str()?.to_string()];
+    if login {
+        prefix.push("--login".into());
+    }
+    prefix.push("--".into());
+    Some(crate::resume::Relay::new(outer, crate::resume::token()?, pid, prefix, resumed))
+}
+
+#[cfg(windows)]
+fn program_relay(_: &Path, _: bool, _: bool, _: Option<&str>) -> Option<crate::resume::Relay> {
+    None
+}
+
+/// The processes under lig's shell, for program resume.
+struct ShellTree(Option<u32>);
+
+impl ShellTree {
+    fn children(pid: u32) -> Vec<u32> {
+        #[cfg(unix)]
+        return crate::process::children(pid);
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            vec![]
+        }
+    }
+
+    fn pgrp(pid: u32) -> Option<u32> {
+        #[cfg(unix)]
+        return crate::process::pgrp(pid);
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            None
+        }
+    }
+}
+
+impl crate::resume::Tree for ShellTree {
+    fn inside(&self, pid: u32) -> bool {
+        self.0.is_some_and(|shell| pid == shell || self.descends(pid, shell))
+    }
+
+    fn descends(&self, pid: u32, ancestor: u32) -> bool {
+        let mut todo = Self::children(ancestor);
+        let mut seen = 0;
+        while let Some(p) = todo.pop() {
+            seen += 1;
+            if p == pid {
+                return true;
+            }
+            if seen < 10_000 {
+                todo.extend(Self::children(p));
+            }
+        }
+        false
+    }
+
+    fn cwd(&self, pid: u32) -> Option<String> {
+        crate::process::cwd(pid)?.to_str().map(str::to_string)
+    }
+
+    fn shell_jobs(&self) -> Vec<u32> {
+        let Some(shell) = self.0 else { return vec![] };
+        let group = Self::pgrp(shell);
+        Self::children(shell).into_iter().filter(|&p| Self::pgrp(p).is_some_and(|g| Some(g) != group)).collect()
+    }
+}
+
 /// PowerShell's integration (see shell/lig.ps1), run after its profile.
 const PWSH_INIT: &str = include_str!("../shell/lig.ps1");
 
@@ -625,9 +727,11 @@ fn shell_command(shell: &Path, login: bool) -> pty::Command {
     cmd
 }
 
-pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
+/// Run `shell` inside lig; `resume`: a program for it to run at its first prompt; `token`: the
+/// terminal's program resume token.
+pub fn run(shell: PathBuf, login: bool, resume: Vec<String>, token: Option<String>) -> Result<i32> {
     if !term::is_terminal() {
-        exec_shell(&shell, login);
+        exec_shell(&shell, login, token.as_deref());
     }
     let (rows, cols) = term::size().unwrap_or((24, 80));
     // bash, fish, nu and PowerShell read accepted completions from this file.
@@ -635,12 +739,32 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         Ok(dir) => dir,
         Err(e) => {
             eprintln!("lig: {e}; starting the shell without lig");
-            exec_shell(&shell, login);
+            exec_shell(&shell, login, token.as_deref());
         }
     };
     let insert_file = runtime.join(format!("lig-{}.insert", std::process::id()));
     let query_file = insert_file.with_extension("query");
+    let cfg = Config::load();
     let mut cmd = shell_command(&shell, login);
+    // Program resume: zsh, bash and fish have the function that runs the program.
+    let resumable = matches!(shell_name(&shell).as_str(), "zsh" | "bash" | "fish");
+    let relay = (resumable && cfg.behavior.program_resume)
+        .then(|| program_relay(&shell, login, !resume.is_empty(), token.as_deref()))
+        .flatten();
+    // Without lig's own, the shell gets the terminal's token, as it would without lig.
+    if let Some(token) = relay.as_ref().map(|r| &r.inner).or(token.as_ref()) {
+        cmd.env("OSC7577_TOKEN", token);
+    }
+    // The program's arguments, each ended by a NUL (none has control characters).
+    let resume_file = (!resume.is_empty() && resumable).then(|| insert_file.with_extension("resume")).filter(|file| {
+        let data: Vec<u8> = resume.iter().flat_map(|a| a.bytes().chain([0])).collect();
+        std::fs::write(file, data).is_ok()
+    });
+    if let Some(file) = &resume_file {
+        cmd.env("LIG_RESUME_FILE", file);
+    } else if !resume.is_empty() {
+        crate::log(&format!("resume: cannot run {resume:?} in {}", shell.display()));
+    }
     #[cfg(target_os = "macos")]
     if let (Ok(session), Ok(pane)) = (std::env::var("ZELLIJ_SESSION_NAME"), std::env::var("ZELLIJ_PANE_ID")) {
         cmd.env(crate::mirror::PANE_OWNER_ENV, crate::mirror::pane_owner(&session, &pane));
@@ -651,7 +775,7 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         Ok(spawned) => spawned,
         Err(e) => {
             eprintln!("lig: starting {} failed: {e:#}", shell.display());
-            exec_shell(&shell, login);
+            exec_shell(&shell, login, token.as_deref());
         }
     };
     let tty = pty_handle.tty_name();
@@ -668,7 +792,6 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
 
     let raw = term::RawMode::enable()?;
     crate::log(&format!("startup shell={} size={rows}x{cols} origin=async", shell.display()));
-    let cfg = Config::load();
     let scrollback = if cfg.preview.enabled { previews::PROMPT_HISTORY } else { usize::from(rows) };
     let parser = vt100::Parser::new(rows, cols, scrollback);
     crate::icons::set_overrides(&cfg.icons);
@@ -740,7 +863,11 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
         pty: writer,
         shell_pty: pty_handle,
         parser,
-        osc: OscFilter::default(),
+        osc: OscFilter::new(relay.is_some()),
+        images: Default::default(),
+        relay,
+        resume_line: if resume_file.is_some() { ResumeLine::Waiting } else { ResumeLine::None },
+        resume_file,
         editing: false,
         hidden: false,
         line: String::new(),
@@ -800,6 +927,9 @@ pub fn run(shell: PathBuf, login: bool) -> Result<i32> {
     }
     let _ = std::fs::remove_file(&s.insert_file);
     let _ = std::fs::remove_file(&s.query_file);
+    if let Some(file) = &s.resume_file {
+        let _ = std::fs::remove_file(file);
+    }
     drop(raw);
     let status = s.shell_pty.wait();
     Ok(signal.map_or(status, |signal| 128 + signal))
@@ -899,6 +1029,14 @@ fn push_typed(typed: &mut Option<String>, key: &Key) {
         }
         _ => *typed = None,
     }
+}
+
+/// Whether `key` toggles the popup. A key bound to both next and toggle (Tab, for some)
+/// opens a closed popup and moves through an open one.
+fn toggle_on_key(bindings: &Bindings, key: &Key, popup_open: bool) -> bool {
+    let action = bindings.action(key);
+    (!popup_open && action == Some(Action::Next) && bindings.has_action(key, Action::Toggle))
+        || action == Some(Action::Toggle)
 }
 
 /// Whether Enter picks the selected suggestion instead of running the line.
@@ -1188,6 +1326,13 @@ struct Session {
     shell_pty: Pty,
     parser: vt100::Parser,
     osc: OscFilter,
+    images: crate::images::Placements,
+    /// Program resume (see resume.rs), with `behavior.program_resume` on.
+    relay: Option<crate::resume::Relay>,
+    /// The program lig was started to resume, run at the first prompt.
+    resume_line: ResumeLine,
+    /// Its arguments, for the shell to read (and remove).
+    resume_file: Option<PathBuf>,
 
     // Shell state reported by the integration.
     /// The shell is editing a command line (from the prompt until Enter).
@@ -1596,6 +1741,7 @@ impl Session {
         {
             self.resync = Some(Resync {
                 size: Some((rows, cols)),
+                image: false,
                 ask_at: Instant::now(),
                 asked: None,
                 stale: false,
@@ -1734,14 +1880,77 @@ impl Session {
 
     // ------------------------------------------------------------ events
 
-    fn on_output(&mut self, data: &[u8]) {
+    fn on_output(&mut self, mut data: &[u8]) {
+        while let Some(end) = self.images.placed(data) {
+            self.on_output_part(&data[..end]);
+            data = &data[end..];
+            // On a pager's screen lig draws nothing: no need to know.
+            if self.startup_cursor.is_none() && self.resync.is_none() && !self.parser.screen().alternate_screen() {
+                self.resync = Some(Resync {
+                    size: None,
+                    image: true,
+                    ask_at: Instant::now(),
+                    asked: None,
+                    stale: false,
+                    shell_reply_until: None,
+                    held: data.to_vec(),
+                });
+                return;
+            }
+        }
+        self.on_output_part(data);
+    }
+
+    fn on_output_part(&mut self, data: &[u8]) {
         let mut fwd = Vec::with_capacity(data.len());
         let mut msgs = vec![];
         self.osc.feed(data, &mut fwd, &mut msgs);
+        if self.relay.is_some() || self.resume_line != ResumeLine::None {
+            self.program_resume(&mut fwd, &mut msgs);
+        }
         if let Some(probe) = &mut self.startup_cursor {
             (fwd, msgs) = probe.output.gate(fwd, msgs);
         }
         self.on_filtered_output(fwd, msgs);
+    }
+
+    /// Program resume: a report from inside goes on to the terminal as lig's, where it was in
+    /// the output; a prompt drops the record of a program that ended; the first prompt runs
+    /// the program lig was started to resume.
+    fn program_resume(&mut self, fwd: &mut Vec<u8>, msgs: &mut Vec<(usize, Msg)>) {
+        let tree = ShellTree(self.shell_pid);
+        let now = crate::resume::now();
+        let local = self.remote.is_none();
+        let mut out = Vec::with_capacity(fwd.len());
+        let (mut from, mut kept) = (0, vec![]);
+        for (pos, m) in std::mem::take(msgs) {
+            let report = match (&m, self.resume_line) {
+                (Msg::Resume(body), _) if local => self.relay.as_mut().and_then(|r| r.report(body, now, &tree)),
+                (Msg::Cwd(_), ResumeLine::None) if local => self.relay.as_mut().and_then(|r| r.at_prompt(now, &tree)),
+                (Msg::Buffer { .. } | Msg::PromptEnd | Msg::Ready { .. }, ResumeLine::Waiting) => {
+                    crate::log("resume: running the program at the first prompt");
+                    self.resume_line = ResumeLine::Running;
+                    self.write_pty(RESUME_LINE);
+                    None
+                }
+                (Msg::Finish, ResumeLine::Running) => {
+                    self.resume_line = ResumeLine::None;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(bytes) = report {
+                out.extend_from_slice(&fwd[from..pos]);
+                out.extend_from_slice(&bytes);
+                from = pos;
+            }
+            if !matches!(m, Msg::Resume(_)) {
+                kept.push((pos + out.len() - from, m));
+            }
+        }
+        out.extend_from_slice(&fwd[from..]);
+        *fwd = out;
+        *msgs = kept;
     }
 
     /// Child output after private shell messages have been removed and any
@@ -1843,6 +2052,7 @@ impl Session {
         if pager && !self.parser.screen().alternate_screen() && std::mem::take(&mut self.normal_unsynced) {
             self.resync = Some(Resync {
                 size: None,
+                image: false,
                 ask_at: Instant::now(),
                 asked: None,
                 stale: false,
@@ -2165,6 +2375,8 @@ impl Session {
             }
             Msg::Remote { pid, control, dest, mosh } => self.start_remote(pid, control, dest, mosh),
             Msg::RemoteEnd => self.end_remote(),
+            // Handled with the output (`program_resume`).
+            Msg::Resume(_) => {}
         }
         self.mark_dirty();
     }
@@ -2360,6 +2572,11 @@ impl Session {
                 fwd.extend_from_slice(raw);
                 continue;
             }
+            // Suggestions the popup was toggled open for came, but aren't drawn yet: draw them,
+            // for the key to act on.
+            if self.manual && !self.popup_open() && self.items_line == self.line && !self.items.is_empty() {
+                self.render();
+            }
             if (key == Key::ENTER && self.enter_should_wait()) || self.popup_key_should_wait(&key) {
                 if !self.unconfirmed().is_empty() {
                     let expected = format!("{}{}", self.line, self.unconfirmed());
@@ -2376,7 +2593,7 @@ impl Session {
                 redraw = true;
                 continue;
             }
-            if self.bindings.action(&key) == Some(Action::Toggle) && self.can_show() {
+            if toggle_on_key(&self.bindings, &key, self.popup_open()) && self.can_show() {
                 self.toggle();
                 redraw = true;
                 continue;
@@ -2580,17 +2797,22 @@ impl Session {
     }
 
     /// A popup key (Tab, arrows, accept) while the popup on screen is kept from an older line
-    /// (fish hasn't reported the new one yet): passed on, the shell would take it. It waits
-    /// like Enter does.
+    /// (fish hasn't reported the new one yet): passed on, the shell would take it. Or Tab
+    /// typed again, or an arrow, while the popup it was toggled open for is loading: it would
+    /// go to the shell, or open the popup again. It waits like Enter does.
     fn popup_key_should_wait(&self, key: &Key) -> bool {
-        self.pending_enter.is_none()
-            && self.shown.is_some()
+        let action = self.bindings.action(key);
+        let stale = self.shown.is_some()
             && self.drawable()
             && (self.fish_stale() || !self.unconfirmed().is_empty())
-            && matches!(
-                self.bindings.action(key),
-                Some(Action::Next | Action::Prev | Action::Accept | Action::AcceptAndRun)
-            )
+            && matches!(action, Some(Action::Next | Action::Prev | Action::Accept | Action::AcceptAndRun));
+        let opening = self.manual
+            && !self.popup_open()
+            && self.can_show()
+            && self.dismissed.as_deref() != Some(self.line.as_str())
+            && self.loading.as_ref().is_some_and(|(l, _, _)| *l == self.line)
+            && matches!(action, Some(Action::Next | Action::Prev));
+        self.pending_enter.is_none() && (stale || opening)
     }
 
     /// Text typed to fish that no report has shown yet, if typed recently.
@@ -2866,6 +3088,7 @@ impl Session {
             None => {
                 self.resync = Some(Resync {
                     size: Some((rows, cols)),
+                    image: false,
                     ask_at,
                     asked: None,
                     stale: false,
@@ -2953,19 +3176,33 @@ impl Session {
         let (row, col) = self.parser.screen().cursor_position();
         // Without an answer, assume what most terminals do: scroll just enough to keep the cursor on screen.
         let (row, col) = report.map_or((row, col), |(r, c)| (r - 1, c - 1));
-        let shift = follow_terminal(&mut self.parser, rows, cols, (row.min(rows - 1), col.min(cols - 1)));
-        crate::log(&format!("resized to {rows}x{cols}: content moved {shift} rows (reported: {})", report.is_some()));
+        let (row, col) = (row.min(rows - 1), col.min(cols - 1));
+        let shift = if r.image && r.size.is_none() && row >= self.parser.screen().cursor_position().0 {
+            // The image took the rows down to the cursor; text above it stayed. If it scrolled
+            // the screen, by how much is unknown, but so are the rows above now (below).
+            self.parser.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+            0
+        } else {
+            follow_terminal(&mut self.parser, rows, cols, (row, col))
+        };
+        crate::log(&format!(
+            "{} {rows}x{cols}: content moved {shift} rows, cursor at {row},{col} (reported: {})",
+            if r.image { "image drawn at" } else { "resized to" },
+            report.is_some()
+        ));
         if let Some(prompt) = &mut self.prompt_end {
             prompt.row = (i32::from(prompt.row) - shift).clamp(0, i32::from(rows) - 1) as u16;
         }
         self.preview_resynced(preview_prompt, shift, rows, shift < 0 || cols != old_cols);
         self.drawn = self.drawn.and_then(|rect| shifted(rect, shift, rows));
         self.shown = self.shown.and_then(|rect| shifted(rect, shift, rows));
-        if shift < 0 || cols != old_cols {
-            // Rows above came back from scrollback or were rewrapped. Bound the unknown
-            // rows now, before new shell output can move the cursor.
+        if shift < 0 || cols != old_cols || r.image {
             self.unknown_rows = u16::MAX;
-            self.known_from();
+            // Bound a resize before more output moves the cursor. After an image, the
+            // reported cursor can still be on its last occupied row, so wait for the prompt.
+            if !r.image {
+                self.known_from();
+            }
         }
         self.mark_dirty();
         if !r.held.is_empty() {
@@ -3168,6 +3405,32 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_toggles_when_closed_and_navigates_when_open() {
+        let mut keys = crate::config::Keys::default();
+        keys.toggle.push("tab".into());
+        let both = Bindings::new(&keys);
+        assert!(toggle_on_key(&both, &Key::TAB, false));
+        assert!(!toggle_on_key(&both, &Key::TAB, true));
+
+        keys.next.retain(|key| key != "tab");
+        let toggle_only = Bindings::new(&keys);
+        assert!(toggle_on_key(&toggle_only, &Key::TAB, true));
+    }
+
+    #[test]
+    fn toggle_does_not_override_higher_priority_bindings() {
+        for (key, action) in [("enter", Action::Accept), ("up", Action::Prev), ("esc", Action::Dismiss)] {
+            let mut keys = crate::config::Keys::default();
+            keys.toggle.push(key.into());
+            let bindings = Bindings::new(&keys);
+            let key = Key::parse_name(key).unwrap();
+            assert!(!toggle_on_key(&bindings, &key, false));
+            assert!(!toggle_on_key(&bindings, &key, true));
+            assert_eq!(bindings.action(&key), Some(action));
+        }
+    }
 
     #[test]
     fn fish_refresh_rejects_stale_replies_and_stays_idle_after_ack() {
